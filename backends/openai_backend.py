@@ -920,7 +920,11 @@ class OpenAIBackend(AgentBackend):
         is_unlimited = unlimited_iterations(max_iters)
         for _ in agent_iteration_steps(max_iters):
             if should_stop():
-                emit(AgentEvent(EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Stopped."))}))
+                emit(
+                    AgentEvent(
+                        EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Stopped."))}
+                    )
+                )
                 emit(AgentEvent(EventType.DONE))
                 return messages
 

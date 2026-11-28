@@ -117,7 +117,9 @@ class AnthropicHttpClient:
                 detail = ""
             return [], (f"HTTP {exc.code}: {detail[:300]}" if detail else f"HTTP {exc.code}")
         except urllib.error.URLError as exc:
-            return [], BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=exc.reason)
+            return [], BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=exc.reason
+            )
         except Exception as exc:  # noqa: BLE001
             return [], f"{type(exc).__name__}: {exc}"
         items = data.get("data") if isinstance(data, dict) else data
@@ -259,7 +261,9 @@ class AnthropicHttpClient:
                     # First connect-error: single retry with backoff.
                     time.sleep(1)
                     continue
-                raise AnthropicHttpError(BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=exc)) from exc
+                raise AnthropicHttpError(
+                    BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=exc)
+                ) from exc
 
             log_event(
                 "transport.headers",
@@ -314,7 +318,9 @@ class AnthropicHttpClient:
 
         if response is None:
             # All attempts exhausted on transient errors / connection errors.
-            raise AnthropicHttpError(BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "HTTP retry failed: {detail}"), detail=last_exc))
+            raise AnthropicHttpError(
+                BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "HTTP retry failed: {detail}"), detail=last_exc)
+            )
 
         # Fix 1: re-bind the socket timeout after getresponse() so the
         # inactivity guard's ``readline()`` cannot block longer than

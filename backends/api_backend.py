@@ -207,7 +207,11 @@ class ApiBackend(AgentBackend):
         is_unlimited = unlimited_iterations(max_iters)
         for _ in agent_iteration_steps(max_iters):
             if should_stop():
-                emit(AgentEvent(EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Stopped."))}))
+                emit(
+                    AgentEvent(
+                        EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Stopped."))}
+                    )
+                )
                 emit(AgentEvent(EventType.DONE))
                 return self._finalize_cancelled_messages(messages)
 
@@ -307,7 +311,12 @@ class ApiBackend(AgentBackend):
                 return messages
             emit(
                 AgentEvent(
-                    EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Reached max {count} iterations."), count=max_iters)}
+                    EventType.THINKING,
+                    {
+                        "text": BackendFeedback(
+                            QT_TRANSLATE_NOOP("BackendFeedback", "Reached max {count} iterations."), count=max_iters
+                        )
+                    },
                 )
             )
             emit(AgentEvent(EventType.DONE))

@@ -71,22 +71,30 @@ CLI_AGENT_CATALOG = (
         "id": "claude",
         "label": "Claude Code",
         "commands": ("claude",),
-        "credential_style": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Claude subscription or Anthropic credentials")),
-        "warning": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Provider policy may treat third-party automation differently.")),
+        "credential_style": BackendFeedback(
+            QT_TRANSLATE_NOOP("BackendFeedback", "Claude subscription or Anthropic credentials")
+        ),
+        "warning": BackendFeedback(
+            QT_TRANSLATE_NOOP("BackendFeedback", "Provider policy may treat third-party automation differently.")
+        ),
         "adapter_class": ClaudeAdapter,
     },
     {
         "id": "codex",
         "label": "Codex CLI",
         "commands": ("codex",),
-        "credential_style": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "OpenAI API key or ChatGPT account in Codex")),
+        "credential_style": BackendFeedback(
+            QT_TRANSLATE_NOOP("BackendFeedback", "OpenAI API key or ChatGPT account in Codex")
+        ),
         "adapter_class": CodexAdapter,
     },
     {
         "id": "cursor",
         "label": "Cursor Agent",
         "commands": ("cursor-agent", "cursor"),
-        "credential_style": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Cursor account or configured provider keys")),
+        "credential_style": BackendFeedback(
+            QT_TRANSLATE_NOOP("BackendFeedback", "Cursor account or configured provider keys")
+        ),
         "adapter_class": CursorAdapter,
     },
     {
@@ -100,7 +108,9 @@ CLI_AGENT_CATALOG = (
         "id": "antigravity",
         "label": "Antigravity CLI",
         "commands": ("agy", "antigravity"),
-        "credential_style": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Google account or Antigravity credentials")),
+        "credential_style": BackendFeedback(
+            QT_TRANSLATE_NOOP("BackendFeedback", "Google account or Antigravity credentials")
+        ),
         "adapter_class": AntigravityAdapter,
     },
     {
@@ -1485,11 +1495,17 @@ class CliToolBackend(AgentBackend):
         keys = _ENV_AUTH_KEYS.get(self.tool, ())
         configured = [key for key in keys if os.environ.get(key)]
         if configured:
-            return "ready", BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Env key configured: {variable}"), variable=configured[0])
+            return "ready", BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "Env key configured: {variable}"), variable=configured[0]
+            )
         if keys:
             return (
                 "unsupported",
-                BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Auth check unavailable. Run the CLI directly to verify login or API keys.")),
+                BackendFeedback(
+                    QT_TRANSLATE_NOOP(
+                        "BackendFeedback", "Auth check unavailable. Run the CLI directly to verify login or API keys."
+                    )
+                ),
             )
         return None
 
@@ -1506,7 +1522,9 @@ class CliToolBackend(AgentBackend):
             return env_status
         cmd = self._check_login_cmd()
         if not cmd:
-            return "unsupported", BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Auth check unavailable for this CLI."))
+            return "unsupported", BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "Auth check unavailable for this CLI.")
+            )
         try:
             result = subprocess.run(  # nosec B603
                 _subprocess_cmd(cmd),
@@ -1530,7 +1548,9 @@ class CliToolBackend(AgentBackend):
             return "ready", detail or BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Logged in"))
         if result.returncode in (1, 2) and detail:
             return "login_required", detail
-        return "unsupported", detail or BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "No auth status command available"))
+        return "unsupported", detail or BackendFeedback(
+            QT_TRANSLATE_NOOP("BackendFeedback", "No auth status command available")
+        )
 
     def list_models(self):
         """Return a list of available models for the selected CLI agent."""
@@ -1630,10 +1650,14 @@ class CliToolBackend(AgentBackend):
                 continue
             output = _process_output(result)
             if result.returncode == 0:
-                return True, (output.splitlines()[0] if output else BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "OK")))
+                return True, (
+                    output.splitlines()[0] if output else BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "OK"))
+                )
             if output:
                 last_err = output.splitlines()[0]
-        return False, last_err or BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "CLI did not respond successfully"))
+        return False, last_err or BackendFeedback(
+            QT_TRANSLATE_NOOP("BackendFeedback", "CLI did not respond successfully")
+        )
 
     # ------------------------------------------------------------------ #
     def _gee_available(self):
@@ -1813,7 +1837,11 @@ class CliToolBackend(AgentBackend):
 
         for _ in agent_iteration_steps(max_iters):
             if should_stop():
-                emit(AgentEvent(EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Stopped."))}))
+                emit(
+                    AgentEvent(
+                        EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Stopped."))}
+                    )
+                )
                 emit(AgentEvent(EventType.DONE))
                 return messages
 
@@ -1844,7 +1872,16 @@ class CliToolBackend(AgentBackend):
                         emit(event)
                     break
                 log_event("cli.malformed_call.retry", tool=adapter.id)
-                emit(AgentEvent(EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Model sent a malformed tool call, retrying..."))}))
+                emit(
+                    AgentEvent(
+                        EventType.THINKING,
+                        {
+                            "text": BackendFeedback(
+                                QT_TRANSLATE_NOOP("BackendFeedback", "Model sent a malformed tool call, retrying...")
+                            )
+                        },
+                    )
+                )
 
             # Support both the new list-based field and legacy single field (for tests).
             pending = getattr(stream, "pending_tool_calls", None) or []
@@ -1901,7 +1938,16 @@ class CliToolBackend(AgentBackend):
                 # mode would never show that JSON, so ask for a clean resend.
                 protocol_retries += 1
                 log_event("cli.protocol.retry", tool=adapter.id, attempt=protocol_retries)
-                emit(AgentEvent(EventType.THINKING, {"text": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Model sent a malformed tool call, retrying..."))}))
+                emit(
+                    AgentEvent(
+                        EventType.THINKING,
+                        {
+                            "text": BackendFeedback(
+                                QT_TRANSLATE_NOOP("BackendFeedback", "Model sent a malformed tool call, retrying...")
+                            )
+                        },
+                    )
+                )
                 nudge = {"role": "user", "content": _PROTOCOL_RETRY_PROMPT}
                 messages.extend([{"role": "assistant", "content": stream.malformed_protocol}, nudge])
                 new_messages = [nudge]
@@ -1926,7 +1972,9 @@ class CliToolBackend(AgentBackend):
                 if full_text:
                     messages.append({"role": "assistant", "content": full_text})
             elif not stream.had_error:
-                fallback = BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "The CLI agent completed without returning a response."))
+                fallback = BackendFeedback(
+                    QT_TRANSLATE_NOOP("BackendFeedback", "The CLI agent completed without returning a response.")
+                )
                 emit(AgentEvent(EventType.TEXT, {"text": fallback}))
                 messages.append({"role": "assistant", "content": fallback})
             emit(AgentEvent(EventType.DONE))
@@ -1935,7 +1983,11 @@ class CliToolBackend(AgentBackend):
         emit(
             AgentEvent(
                 EventType.ERROR,
-                {"error": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "CLI proxy reached the maximum tool iterations."))},
+                {
+                    "error": BackendFeedback(
+                        QT_TRANSLATE_NOOP("BackendFeedback", "CLI proxy reached the maximum tool iterations.")
+                    )
+                },
             )
         )
         emit(AgentEvent(EventType.DONE))
@@ -2106,7 +2158,14 @@ class CliToolBackend(AgentBackend):
                 self._finalize_process(self._proc)
             emit(
                 AgentEvent(
-                    EventType.ERROR, {"error": BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Failed to launch {tool}: {detail}"), tool=self.tool, detail=err_detail)}
+                    EventType.ERROR,
+                    {
+                        "error": BackendFeedback(
+                            QT_TRANSLATE_NOOP("BackendFeedback", "Failed to launch {tool}: {detail}"),
+                            tool=self.tool,
+                            detail=err_detail,
+                        )
+                    },
                 )
             )
             stream = NormalizingStream(adapter, emit)
