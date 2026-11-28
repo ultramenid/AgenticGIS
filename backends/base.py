@@ -103,6 +103,8 @@ class AgentBackend(ABC):
 
     def validate(self) -> Optional[str]:
         p = self._provider()
+        if p is None or not p["key_env"]:
+            return None  # custom endpoints and Ollama run without a key; Settings says so
         key = (
             (self.config.get("api_key") or os.environ.get(p["key_env"], ""))
             if p
@@ -110,7 +112,9 @@ class AgentBackend(ABC):
         )
         label = p["label"] if p else BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Custom endpoint"))
         if not key:
-            key_env = p["key_env"] if p else BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "the provider key env"))
+            key_env = (
+                p["key_env"] if p else BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "the provider key env"))
+            )
             return BackendFeedback(
                 QT_TRANSLATE_NOOP(
                     "BackendFeedback",

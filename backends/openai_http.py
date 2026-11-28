@@ -126,9 +126,15 @@ class OpenAIHttpClient:
     def _parse_base_url(base_url):
         parsed = urllib.parse.urlparse(base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "OpenAI base URL must be an absolute HTTP(S) URL")))
+            raise ValueError(
+                BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "OpenAI base URL must be an absolute HTTP(S) URL"))
+            )
         if parsed.query or parsed.fragment:
-            raise ValueError(BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "OpenAI base URL must not contain a query or fragment")))
+            raise ValueError(
+                BackendFeedback(
+                    QT_TRANSLATE_NOOP("BackendFeedback", "OpenAI base URL must not contain a query or fragment")
+                )
+            )
         return parsed
 
     def _chat_path(self):
@@ -222,10 +228,9 @@ class OpenAIHttpClient:
                     pass
 
     def _headers(self):
-        headers = {
-            "content-type": "application/json",
-            "authorization": f"Bearer {self.api_key}",
-        }
+        headers = {"content-type": "application/json"}
+        if self.api_key:  # keyless local servers: don't send "Bearer None"
+            headers["authorization"] = f"Bearer {self.api_key}"
         if self.org:
             headers["openai-organization"] = self.org
         headers.update(self.extra_headers)
@@ -262,7 +267,9 @@ class OpenAIHttpClient:
             err = f"HTTP {exc.code}: {detail[:300]}" if detail else f"HTTP {exc.code}"
             return [], err
         except urllib.error.URLError as exc:
-            return [], BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=exc.reason)
+            return [], BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=exc.reason
+            )
         except Exception as exc:  # noqa: BLE001
             return [], f"{type(exc).__name__}: {exc}"
 
@@ -545,7 +552,9 @@ class OpenAIHttpClient:
                     )
                     time.sleep(1.0 * (2 ** attempt))
                     continue
-                raise OpenAIHttpError(BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=exc)) from exc
+                raise OpenAIHttpError(
+                    BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=exc)
+                ) from exc
 
             with self._active_lock:
                 self._active_response = response
@@ -614,7 +623,9 @@ class OpenAIHttpClient:
             except OSError:  # nosec B110
                 pass
             return response
-        raise OpenAIHttpError(BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=last_error))
+        raise OpenAIHttpError(
+            BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Connection error: {detail}"), detail=last_error)
+        )
 
     @staticmethod
     def _log_cache_usage(event, last_logged=None):
