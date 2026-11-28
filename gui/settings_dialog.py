@@ -7,10 +7,11 @@ Three connection modes:
 """
 
 import os
+import re
 from html import escape
 
-from qgis.PyQt.QtCore import QCoreApplication, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
-from qgis.PyQt.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
+from qgis.PyQt.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from qgis.PyQt.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -30,7 +31,6 @@ from qgis.PyQt.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QTabBar,
-    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -42,7 +42,10 @@ from .backend_feedback import display_backend_feedback
 from ..backends.cli_backend import CLI_AGENT_CATALOG, _agent_id_for_binary_path
 from ..backends import providers
 from .theme import (
+    TOOLTIP_QSS,
+    chevron_icon,
     clamp_font_scale,
+    fs,
     set_font_scale,
     ui_font,
     DIALOG_SURFACE as _SURFACE,
@@ -79,27 +82,25 @@ def _mono(size=12, weight=None):
 
 
 # ── Stylesheets ───────────────────────────────────────────────────────────────
-_DIALOG_SS = (
-    f"QDialog {{ background: {_SURFACE}; }}"
+# The dialog itself only gets an ID-scoped background: anything broader would cascade into the
+# QMessageBox / QFileDialog it raises. The rest is set on its two panes (rail and content).
+_DIALOG_SS = f"QDialog#AgenticGisSettings {{ background: {_SURFACE}; }}"
+
+_PANE_SS = (
     f"QWidget {{ color: {_TEXT}; }}"
+    + TOOLTIP_QSS +
     f"QScrollArea {{ background: transparent; border: none; }}"
     f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}"
-    f"QScrollBar::handle:vertical {{ background: {_BORDER}; border-radius: 3px; min-height: 24px; }}"
-    f"QScrollBar::handle:vertical:hover {{ background: {_TEXT_4}; }}"
-    f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}"
-)
-
-_TOOLTIP_SS = (
-    f"QToolTip {{"
-    f"  background-color: {_SURFACE_HOV}; color: {_TEXT};"
-    f"  border: 1px solid {_BORDER}; border-radius: 6px; padding: 5px 8px;"
-    f"}}"
+    f"QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 2px; }}"
+    f"QScrollBar::handle {{ background: {_TEXT_4}; border-radius: 3px; min-height: 24px; min-width: 24px; }}"
+    f"QScrollBar::handle:hover {{ background: {_TEXT_3}; }}"
+    f"QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}"
 )
 
 _INPUT_SS = (
     f"QLineEdit {{"
     f"  background: {_INPUT_BG}; color: {_TEXT};"
-    f"  border: 1px solid {_BORDER}; border-radius: 6px;"
+    f"  border: 1px solid {_TEXT_4}; border-radius: 6px;"
     f"  padding: 4px 8px; min-height: 18px;"
     f"  selection-background-color: {_BLUE};"
     f"}}"
@@ -110,9 +111,9 @@ _INPUT_SS = (
 _COMBO_SS = (
     f"QComboBox {{"
     f"  background: {_INPUT_BG}; color: {_TEXT};"
-    f"  border: 1px solid {_BORDER}; border-radius: 6px; padding: 4px 8px; min-height: 18px;"
+    f"  border: 1px solid {_TEXT_4}; border-radius: 6px; padding: 4px 8px; min-height: 18px;"
     f"}}"
-    f"QComboBox:hover {{ border-color: {_TEXT_4}; }}"
+    f"QComboBox:hover {{ border-color: {_TEXT_3}; }}"
     f"QComboBox:focus {{ border-color: {_BLUE}; }}"
     f"QComboBox::drop-down {{ border: none; width: 18px; }}"
     f"QComboBox QAbstractItemView {{"
@@ -121,20 +122,36 @@ _COMBO_SS = (
     f"}}"
 )
 
+
+class _Combo(QComboBox):
+    """QComboBox that paints its own chevron (a stylesheet arrow would need an image file)."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        size = fs(10)
+        painter = QPainter(self)
+        chevron_icon(_TEXT_3, size).paint(
+            painter, QRect(self.width() - size - 12, (self.height() - size) // 2, size + 4, size)
+        )
+        painter.end()
+
+
 # Agent picker: a row of icon tiles instead of a text list.
 _AGENT_TILES_SS = (
     f"QListWidget {{ background: transparent; border: none; outline: none; }}"
-    f"QListWidget::item {{ color: {_TEXT_2}; border-radius: 8px; }}"
+    f"QListWidget::item {{ color: {_TEXT_2}; border: 1px solid transparent; border-radius: 8px; }}"
     f"QListWidget::item:hover {{ background: {_SURFACE_HOV}; }}"
     f"QListWidget::item:selected {{ background: {_BORDER}; color: {_TEXT}; }}"
+    f"QListWidget::item:focus {{ border-color: {_BLUE}; }}"
 )
 
 
 class _TileList(QListWidget):
     """Wrapping icon grid whose height always fits its visible tiles (no scrollbars)."""
 
-    def __init__(self, tile=QSize(92, 74), parent=None):
+    def __init__(self, tile=None, parent=None):
         super().__init__(parent)
+        tile = tile or QSize(fs(92), fs(74))   # follows the font scale, or labels clip
         self._tile = tile
         self.setViewMode(QListView.ViewMode.IconMode)
         self.setFlow(QListView.Flow.LeftToRight)
@@ -142,7 +159,7 @@ class _TileList(QListWidget):
         self.setResizeMode(QListView.ResizeMode.Adjust)
         self.setMovement(QListView.Movement.Static)
         self.setWordWrap(True)
-        self.setIconSize(QSize(36, 36))
+        self.setIconSize(QSize(fs(36), fs(36)))
         self.setGridSize(tile)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -193,7 +210,7 @@ def _agent_icon(agent_id, label, in_use=False, installed=True, size=36):
     inset = 2 if in_use else 1
     painter.drawEllipse(QRectF(inset, inset, size - 2 * inset, size - 2 * inset))
     if logo:
-        pad = size * 0.25
+        pad = size * 0.2
         if not installed:
             painter.setOpacity(0.45)  # full-colour marks can't be tinted grey
         logo.render(painter, QRectF(pad, pad, size - 2 * pad, size - 2 * pad))
@@ -203,6 +220,41 @@ def _agent_icon(agent_id, label, in_use=False, installed=True, size=36):
         painter.setFont(_mono(12, QFont.Weight.DemiBold))
         letters = (label.split() or ["?"])[0][:2].title()
         painter.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, letters)
+    painter.end()
+    return QIcon(pix)
+
+
+def _glyph_pixmap(size):
+    ratio = 2
+    pix = QPixmap(size * ratio, size * ratio)
+    pix.setDevicePixelRatio(ratio)
+    pix.fill(QColor(0, 0, 0, 0))
+    return pix
+
+
+def _dot_icon(color, size):
+    """Filled dot: marks the active connection tab."""
+    pix = _glyph_pixmap(size)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color))
+    painter.drawEllipse(QRectF(1, 1, size - 2, size - 2))
+    painter.end()
+    return QIcon(pix)
+
+
+def _eye_icon(crossed, size=16):
+    """Eye (show the key) or crossed-out eye (hide it) for a password field's action."""
+    pix = _glyph_pixmap(size)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor(_TEXT_2), 1.3))
+    painter.drawEllipse(QRectF(1.5, 4.5, size - 3, size - 9))
+    painter.setBrush(QColor(_TEXT_2))
+    painter.drawEllipse(QRectF(size / 2 - 2, size / 2 - 2, 4, 4))
+    if crossed:
+        painter.drawLine(QPointF(3, size - 3), QPointF(size - 3, 3))
     painter.end()
     return QIcon(pix)
 
@@ -220,34 +272,41 @@ _TAB_SS = (
 
 _RAIL_SS = (
     f"QListWidget {{ background: transparent; border: none; outline: none; }}"
-    f"QListWidget::item {{ color: {_TEXT_3}; padding: 6px 8px; border-radius: 6px; margin: 1px 0; }}"
+    f"QListWidget::item {{ color: {_TEXT_3}; padding: 6px 8px; border: 1px solid transparent;"
+    f" border-radius: 6px; margin: 1px 0; }}"
     f"QListWidget::item:hover {{ background: {_SURFACE_2}; color: {_TEXT}; }}"
     f"QListWidget::item:selected {{ background: {_SURFACE_HOV}; color: {_TEXT}; }}"
+    f"QListWidget::item:focus {{ border-color: {_BLUE}; }}"
 )
 
+# Every button shows keyboard focus as a blue border (the native focus box is switched off).
 _BTN_PRIMARY_SS = (
     f"QPushButton {{"
-    f"  background: {_ACCENT}; color: {_SURFACE};"
+    f"  background: {_ACCENT}; color: {_SURFACE}; outline: none;"
     f"  border: none; border-radius: 6px; padding: 6px 16px; font-weight: 600;"
     f"}}"
     f"QPushButton:hover {{ background: {_ACCENT_HOV}; }}"
     f"QPushButton:pressed {{ background: {_TEXT_2}; }}"
+    f"QPushButton:focus {{ border: 2px solid {_BLUE}; padding: 4px 14px; }}"
+    f"QPushButton:disabled {{ background: {_BORDER}; color: {_TEXT_3}; }}"
 )
 
 _BTN_SECONDARY_SS = (
     f"QPushButton {{"
-    f"  background: transparent; color: {_TEXT_2};"
+    f"  background: transparent; color: {_TEXT_2}; outline: none;"
     f"  border: 1px solid {_BORDER}; border-radius: 6px; padding: 6px 16px;"
     f"}}"
     f"QPushButton:hover {{ background: {_SURFACE_2}; color: {_TEXT}; }}"
+    f"QPushButton:focus {{ border-color: {_BLUE}; }}"
 )
 
 _BTN_GHOST_SS = (
     f"QPushButton {{"
-    f"  background: transparent; color: {_TEXT_2};"
+    f"  background: transparent; color: {_TEXT_2}; outline: none;"
     f"  border: 1px solid {_BORDER}; border-radius: 6px; padding: 4px 10px;"
     f"}}"
     f"QPushButton:hover {{ background: {_SURFACE_HOV}; color: {_TEXT}; }}"
+    f"QPushButton:focus {{ border-color: {_BLUE}; }}"
     f"QPushButton:disabled {{ color: {_TEXT_4}; border-color: {_BORDER_SOFT}; }}"
 )
 
@@ -262,20 +321,75 @@ def _inp(widget):
 def _cmb(widget):
     widget.setFont(_mono(12))
     widget.setStyleSheet(_COMBO_SS)
+    # The popup's frame (strips above and below the list) only takes a rule set on the popup
+    # itself; from the combo's sheet it kept the light QGIS palette around the dark list.
+    widget.view().window().setStyleSheet(f"QComboBoxPrivateContainer {{ background: {_SURFACE_2}; }}")
     return widget
 
 
-def _install_tooltip_palette():
-    palette = QToolTip.palette()
-    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
-        palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor(_SURFACE_HOV))
-        palette.setColor(group, QPalette.ColorRole.ToolTipText, QColor(_TEXT))
-    QToolTip.setPalette(palette)
-    QToolTip.setFont(_mono(11))
-    app = QApplication.instance()
-    if app is not None and "QToolTip" not in app.styleSheet():
-        existing = app.styleSheet().rstrip()
-        app.setStyleSheet((existing + "\n" if existing else "") + _TOOLTIP_SS)
+def _key_field():
+    """``(row layout, QLineEdit, show/hide button)`` for a masked API key.
+
+    The eye is a real button after the field in the tab order (Space toggles it), not an
+    action inside the field: that one could only be reached with the mouse.
+    """
+    edit = _inp(QLineEdit())
+    edit.setEchoMode(QLineEdit.EchoMode.Password)
+    eye = _ghost_btn("")
+    eye.setStyleSheet(_BTN_GHOST_SS + "QPushButton { padding: 4px 5px; }")
+    eye.setIconSize(QSize(16, 16))
+    edit.setMinimumWidth(fs(260) - 34)   # field + gap + button line up with the other fields
+
+    def show_state():
+        shown = edit.echoMode() == QLineEdit.EchoMode.Normal
+        label = (QCoreApplication.translate("SettingsDialog", "Hide key") if shown
+                 else QCoreApplication.translate("SettingsDialog", "Show key"))
+        eye.setIcon(_eye_icon(shown))
+        eye.setToolTip(label)
+        eye.setAccessibleName(label)
+
+    def toggle(_checked=False):
+        hidden = edit.echoMode() == QLineEdit.EchoMode.Password
+        edit.setEchoMode(QLineEdit.EchoMode.Normal if hidden else QLineEdit.EchoMode.Password)
+        show_state()
+
+    show_state()
+    eye.clicked.connect(toggle)
+    row = QHBoxLayout()
+    row.setSpacing(6)
+    row.addWidget(edit, 1)
+    row.addWidget(eye)
+    return row, edit, eye
+
+
+def _short_error(err):
+    """One short line for a status label; never the provider's raw response body.
+
+    HTTP errors arrive as ``HTTP <code>: <JSON body>``, and that body can echo part of the key.
+    """
+    text = str(display_backend_feedback(err) or "").strip()
+    match = re.match(r"HTTP (\d{3})\b", text)
+    if not match:
+        line = text.splitlines()[0] if text else ""
+        return line if len(line) <= 160 else line[:159] + "…"
+    code = int(match.group(1))
+    if code in (401, 403):
+        template = QCoreApplication.translate("SettingsDialog", "the API key was not accepted (HTTP {code}).")
+    elif code == 404:
+        template = QCoreApplication.translate(
+            "SettingsDialog", "nothing was found at this address (HTTP {code}). Check the base URL."
+        )
+    elif code == 429:
+        template = QCoreApplication.translate(
+            "SettingsDialog", "too many requests, or no quota left (HTTP {code}). Try again later."
+        )
+    elif code >= 500:
+        template = QCoreApplication.translate(
+            "SettingsDialog", "the server had a problem (HTTP {code}). Try again later."
+        )
+    else:
+        template = QCoreApplication.translate("SettingsDialog", "the server refused the request (HTTP {code}).")
+    return template.format(code=code)
 
 
 def _plugin_version():
@@ -328,9 +442,10 @@ class _ModelPickerWidget(QWidget):
         f"  background: {_INPUT_BG}; width: 5px; margin: 0;"
         f"}}"
         f"QScrollBar::handle:vertical {{"
-        f"  background: {_BORDER_SOFT}; border-radius: 2px; min-height: 16px;"
+        f"  background: {_TEXT_4}; border-radius: 2px; min-height: 16px;"
         f"}}"
         f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}"
+        + TOOLTIP_QSS   # the popup is a child of the dialog, outside the two styled panes
     )
 
     def __init__(self, placeholder=None, parent=None):
@@ -352,7 +467,8 @@ class _ModelPickerWidget(QWidget):
         self._btn = QPushButton()
         self._btn.setFont(_mono(12))
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        # Ignored: the field keeps its width and elides, instead of growing with a long model id.
+        self._btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._btn.clicked.connect(self._toggle_popup)
         self._refresh_btn()
         lay.addWidget(self._btn)
@@ -362,28 +478,40 @@ class _ModelPickerWidget(QWidget):
         is_active = bool(text and text == self._active)
         display = (text + "  ●") if is_active else (text or self._placeholder)
         color = _TEXT if text else _TEXT_3
-        self._btn.setText(display)
+        room = max(0, self._btn.width() - 42)   # stylesheet padding (8 + 30) and borders
+        # Model ids differ at both ends, so they are cut in the middle; the placeholder at the end.
+        mode = Qt.TextElideMode.ElideMiddle if text else Qt.TextElideMode.ElideRight
+        self._btn.setText(self._btn.fontMetrics().elidedText(display, mode, room))
+        tip = text
+        if is_active:
+            tip += "\n" + QCoreApplication.translate(
+                "SettingsDialog", "{mark} marks the model that is saved now."
+            ).format(mark="●")
+        self._btn.setToolTip(tip)
+        self._btn.setAccessibleDescription(text)
         self._btn.setStyleSheet(
             f"QPushButton {{"
-            f"  background: {_INPUT_BG}; color: {color};"
-            f"  border: 1px solid {_BORDER}; border-radius: 6px;"
+            f"  background: {_INPUT_BG}; color: {color}; outline: none;"
+            f"  border: 1px solid {_TEXT_4}; border-radius: 6px;"
             f"  padding: 4px 30px 4px 8px; text-align: left; min-height: 18px;"
             f"}}"
-            f"QPushButton:hover {{ border-color: {_BLUE}; }}"
+            f"QPushButton:hover, QPushButton:focus {{ border-color: {_BLUE}; }}"
             f"QPushButton::menu-indicator {{ width: 0; }}"
         )
-        # Arrow overlay via a child label positioned at the right
+        # Chevron overlay: a child label kept above the button, at its right edge
         if not hasattr(self, "_arrow_lbl"):
-            self._arrow_lbl = QLabel("▾", self)
-            self._arrow_lbl.setFont(_mono(11))
-            self._arrow_lbl.setStyleSheet(
-                f"color: {_TEXT_3}; background: transparent;"
-            )
+            size = fs(10)
+            self._arrow_lbl = QLabel(self)
+            self._arrow_lbl.setPixmap(chevron_icon(_TEXT_3, size).pixmap(size + 4, size))
+            self._arrow_lbl.setStyleSheet("background: transparent;")
+            self._arrow_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._arrow_lbl.adjustSize()
+        geom = self._btn.geometry()
         self._arrow_lbl.move(
-            self._btn.width() - self._arrow_lbl.width() - 10,
-            (self._btn.height() - self._arrow_lbl.height()) // 2,
+            geom.right() - self._arrow_lbl.width() - 8,
+            geom.center().y() - self._arrow_lbl.height() // 2,
         )
+        self._arrow_lbl.raise_()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -419,7 +547,7 @@ class _ModelPickerWidget(QWidget):
         popup = QFrame(self.window(), Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         popup.setObjectName("ModelPopup")
         popup.setStyleSheet(self._POPUP_SS)
-        popup.setFixedWidth(max(self._btn.width(), 300))
+        popup.setFixedWidth(max(self._btn.width(), fs(320)))
 
         vlay = QVBoxLayout(popup)
         vlay.setContentsMargins(0, 0, 0, 6)
@@ -433,6 +561,7 @@ class _ModelPickerWidget(QWidget):
         lst = QListWidget()
         lst.setFont(_mono(12))
         lst.setMaximumHeight(240)
+        lst.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)   # long ids are elided
         vlay.addWidget(lst)
 
         self._popup = popup
@@ -441,10 +570,12 @@ class _ModelPickerWidget(QWidget):
 
         self._rebuild_list()
 
-        pos = self._btn.mapToGlobal(self._btn.rect().bottomLeft())
-        popup.move(pos)
+        # Right-aligned with the field, so the wider popup stays over the dialog.
+        pos = self._btn.mapToGlobal(self._btn.rect().bottomRight())
+        popup.move(pos.x() - popup.width() + 1, pos.y())
         popup.show()
         search.setFocus()
+        search.installEventFilter(self)   # Up/Down move through the list
 
         search.textChanged.connect(self._rebuild_list)
         search.returnPressed.connect(self._commit_search)
@@ -465,6 +596,14 @@ class _ModelPickerWidget(QWidget):
         lst = self._popup._list
         lst.clear()
         q = query.strip().lower()
+        metrics = QFontMetrics(_mono(12, QFont.Weight.DemiBold))
+        room = self._popup.width() - 34   # item padding (2 x 10), scrollbar, frame
+
+        def _entry(model_id):
+            it = QListWidgetItem(metrics.elidedText(f"  {model_id}", Qt.TextElideMode.ElideMiddle, room))
+            it.setData(Qt.ItemDataRole.UserRole, model_id)
+            it.setToolTip(model_id)
+            return it
 
         # Section header helper
         def _header(text):
@@ -477,9 +616,8 @@ class _ModelPickerWidget(QWidget):
         # ── Active model pinned at top ────────────────────────────────────
         if self._active:
             if not q or q in self._active.lower():
-                lst.addItem(_header(QCoreApplication.translate("SettingsDialog", "  ACTIVE")))
-                it = QListWidgetItem(f"  {self._active}")
-                it.setData(Qt.ItemDataRole.UserRole, self._active)
+                lst.addItem(_header("  " + QCoreApplication.translate("SettingsDialog", "ACTIVE")))
+                it = _entry(self._active)
                 it.setForeground(QColor(_BLUE))
                 it.setFont(_mono(12, QFont.Weight.DemiBold))
                 lst.addItem(it)
@@ -490,17 +628,15 @@ class _ModelPickerWidget(QWidget):
             if m != self._active and (not q or q in m.lower())
         ]
         if filtered:
-            lst.addItem(_header(QCoreApplication.translate("SettingsDialog", "  AVAILABLE")))
+            lst.addItem(_header("  " + QCoreApplication.translate("SettingsDialog", "AVAILABLE")))
             for m in filtered:
-                it = QListWidgetItem(f"  {m}")
-                it.setData(Qt.ItemDataRole.UserRole, m)
-                lst.addItem(it)
+                lst.addItem(_entry(m))
 
         # ── Custom entry hint when nothing matches ────────────────────────
         if q and not self._active_matches(q) and not filtered:
-            lst.addItem(_header(QCoreApplication.translate("SettingsDialog", "  CUSTOM")))
-            it = QListWidgetItem(QCoreApplication.translate(
-                "SettingsDialog", '  Use "{model}"'
+            lst.addItem(_header("  " + QCoreApplication.translate("SettingsDialog", "CUSTOM")))
+            it = QListWidgetItem("  " + QCoreApplication.translate(
+                "SettingsDialog", 'Use "{model}"'
             ).format(model=query.strip()))
             it.setData(Qt.ItemDataRole.UserRole, query.strip())
             it.setForeground(QColor(_TEXT_2))
@@ -509,11 +645,28 @@ class _ModelPickerWidget(QWidget):
     def _active_matches(self, q):
         return bool(self._active and q and q in self._active.lower())
 
+    def eventFilter(self, obj, event):
+        """Up/Down in the search box walk the selectable rows of the list."""
+        if (self._popup and obj is self._popup._search and event.type() == QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up)):
+            lst = self._popup._list
+            step = 1 if event.key() == Qt.Key.Key_Down else -1
+            row = lst.currentRow() + step
+            while 0 <= row < lst.count() and not lst.item(row).data(Qt.ItemDataRole.UserRole):
+                row += step   # skip section headers
+            if 0 <= row < lst.count():
+                lst.setCurrentRow(row)
+            return True
+        return super().eventFilter(obj, event)
+
     def _commit_search(self):
-        """Enter pressed in the search box: pick top selectable item or typed text."""
+        """Enter pressed in the search box: pick the highlighted row, else the top one, else the typed text."""
         if not self._popup:
             return
         lst = self._popup._list
+        if lst.currentItem() is not None and lst.currentItem().data(Qt.ItemDataRole.UserRole):
+            self._apply(lst.currentItem().data(Qt.ItemDataRole.UserRole))
+            return
         # Find first selectable item
         for i in range(lst.count()):
             it = lst.item(i)
@@ -558,7 +711,16 @@ class _BgTask(QThread):
 # Running tasks are held here, not by the dialog, so closing the dialog
 # mid-scan can't destroy a QThread that is still running.
 _LIVE_TASKS = set()
-_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+_SPINNER = "◐◓◑◒"   # braille spinner frames fell back to a faint two-dot glyph
+
+
+def _label_ss(color):
+    """Sheet for a coloured label.
+
+    The tooltip rule has to follow in the same sheet: a tooltip is itself a QLabel, so it would
+    take the label's colour and transparent background (light text on a white tooltip).
+    """
+    return f"QLabel {{ color: {color}; background: transparent; }}" + TOOLTIP_QSS
 
 
 def _lbl(text, color=_TEXT_2, size=12, italic=False):
@@ -567,7 +729,7 @@ def _lbl(text, color=_TEXT_2, size=12, italic=False):
     if italic:
         f.setItalic(True)
     w.setFont(f)
-    w.setStyleSheet(f"color: {color}; background: transparent;")
+    w.setStyleSheet(_label_ss(color))
     return w
 
 
@@ -601,6 +763,10 @@ class _Toggle(QCheckBox):
         p.drawRoundedRect(QRectF(0, 0, 36, 20), 10, 10)
         p.setBrush(QColor("#ffffff"))
         p.drawEllipse(QRectF(18 if self.isChecked() else 2, 2, 16, 16))
+        if self.hasFocus():   # keyboard focus ring; the track is blue when on, so the ring is not
+            p.setPen(QPen(QColor(_TEXT), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(0.75, 0.75, 34.5, 18.5), 9.25, 9.25)
         p.end()
 
 
@@ -640,10 +806,16 @@ class _Card(QFrame):
         left.setSpacing(3)
         title = label if isinstance(label, QLabel) else _lbl(label, color=_TEXT, size=13)
         title.setFont(_mono(13, QFont.Weight.Medium))
+        title.setWordWrap(True)
         left.addWidget(title)
         if description is not None:
             desc = description if isinstance(description, QLabel) else _lbl(description, color=_TEXT_3)
             desc.setWordWrap(True)
+            # Ignored width: a long unbreakable word (URL, error text) is clipped by the label
+            # instead of widening the whole page and pushing the controls off the edge.
+            policy = desc.sizePolicy()   # keeps the height-for-width flag set by setWordWrap
+            policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+            desc.setSizePolicy(policy)
             left.addWidget(desc)
         h.addLayout(left, 1)
         if control is not None:
@@ -652,8 +824,13 @@ class _Card(QFrame):
             holder.addStretch(0 if stretch_control else 1)
             if isinstance(control, QWidget):
                 holder.addWidget(control, 1 if stretch_control else 0)
+                widgets = [control]
             else:
                 holder.addLayout(control, 1 if stretch_control else 0)
+                widgets = [control.itemAt(i).widget() for i in range(control.count())]
+            for widget in widgets:   # buttons are named by their own text or tooltip
+                if widget is not None and not isinstance(widget, QPushButton):
+                    widget.setAccessibleName(title.text())
             h.addLayout(holder, 1 if stretch_control else 0)
         return row
 
@@ -687,9 +864,13 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.config = config
         self.setWindowTitle(QCoreApplication.translate("SettingsDialog", "AgenticGIS — Settings"))
-        self.setMinimumSize(720, 560)
-        self.resize(820, 680)
-        _install_tooltip_palette()
+        # Sizes follow the font scale (fixed pixels clipped the content at 150-200%), capped to
+        # the screen; a page that still does not fit scrolls horizontally.
+        screen = QApplication.primaryScreen()
+        room = screen.availableGeometry().size() if screen else QSize(fs(820), fs(680))
+        self.setMinimumSize(min(fs(720), room.width() - 40), min(fs(560), room.height() - 80))
+        self.resize(min(fs(820), room.width() - 40), min(fs(680), room.height() - 80))
+        self.setObjectName("AgenticGisSettings")
         self.setStyleSheet(_DIALOG_SS)
         self._build_ui()
         self._load()
@@ -704,9 +885,10 @@ class SettingsDialog(QDialog):
         # ─ left rail ─
         rail = QFrame()
         rail.setObjectName("SettingsRail")
-        rail.setFixedWidth(184)
+        rail.setFixedWidth(fs(184))
         rail.setStyleSheet(
-            f"QFrame#SettingsRail {{ background: {_SURFACE_2}; border: none;"
+            _PANE_SS
+            + f"QFrame#SettingsRail {{ background: {_SURFACE_2}; border: none;"
             f" border-right: 1px solid {_BORDER_SOFT}; }}"
         )
         rail_col = QVBoxLayout(rail)
@@ -723,8 +905,10 @@ class SettingsDialog(QDialog):
         self._rail.setFont(_mono(13))
         self._rail.setStyleSheet(_RAIL_SS)
         self._rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._rail.setAccessibleName(QCoreApplication.translate("SettingsDialog", "Settings"))
         for name in (
             QCoreApplication.translate("SettingsDialog", "Connection"),
+            QCoreApplication.translate("SettingsDialog", "Permissions"),
             QCoreApplication.translate("SettingsDialog", "External agents"),
             QCoreApplication.translate("SettingsDialog", "Appearance"),
         ):
@@ -739,13 +923,14 @@ class SettingsDialog(QDialog):
 
         # ─ content column ─
         content = QWidget()
+        content.setStyleSheet(_PANE_SS)
         col = QVBoxLayout(content)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
 
         crumb_bar = QFrame()
         crumb_bar.setObjectName("SettingsCrumb")
-        crumb_bar.setFixedHeight(42)
+        crumb_bar.setFixedHeight(max(42, fs(13) + 26))
         crumb_bar.setStyleSheet(
             f"QFrame#SettingsCrumb {{ background: transparent; border: none;"
             f" border-bottom: 1px solid {_BORDER_SOFT}; }}"
@@ -761,6 +946,7 @@ class SettingsDialog(QDialog):
         self._pages = QStackedWidget()
         self._pages.setStyleSheet("QStackedWidget { background: transparent; }")
         self._pages.addWidget(self._page(self._connection_page()))
+        self._pages.addWidget(self._page(self._permissions_section()))
         self._pages.addWidget(self._page(self._mcp_section()))
         self._pages.addWidget(self._page(self._appearance_section()))
         col.addWidget(self._pages, 1)
@@ -775,7 +961,14 @@ class SettingsDialog(QDialog):
         btn_row = QHBoxLayout(footer)
         btn_row.setContentsMargins(24, 12, 24, 12)
         btn_row.setSpacing(8)
-        note = _lbl(QCoreApplication.translate("SettingsDialog", "Runs entirely on QGIS's bundled Python — nothing to install."), color=_TEXT_4, size=11)
+        note = _lbl(
+            QCoreApplication.translate(
+                "SettingsDialog", "Runs entirely on QGIS's bundled Python — nothing to install."
+            ),
+            color=_TEXT_4,
+            size=11,
+        )
+        note.setWordWrap(True)   # was cut mid-letter when the buttons left it too little room
         btn_row.addWidget(note, 1)
 
         self._cancel_btn = QPushButton(QCoreApplication.translate("SettingsDialog", "Cancel"))
@@ -803,16 +996,17 @@ class SettingsDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         holder = QWidget()
-        holder.setStyleSheet("background: transparent;")
+        # ".QWidget": only plain containers. A selector-less sheet here also reached every
+        # tooltip raised below it and made its background transparent (light text on white).
+        holder.setStyleSheet(".QWidget { background: transparent; }")
         v = QVBoxLayout(holder)
         v.setContentsMargins(24, 20, 24, 24)
         v.setSpacing(0)
         v.addWidget(body)
         v.addStretch(1)
         scroll.setWidget(holder)
-        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.viewport().setStyleSheet(".QWidget { background: transparent; }")
         return scroll
 
     def _show_page(self, index):
@@ -832,11 +1026,16 @@ class SettingsDialog(QDialog):
         v = QVBoxLayout(page)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(12)
-        v.addWidget(_group_header(
-            QCoreApplication.translate("SettingsDialog", "Connection"),
-            QCoreApplication.translate("SettingsDialog", "How AgenticGIS reaches a model. Configure any mode; the one marked "
-            "“Active” is used for chat after you Save."),
-        ))
+        v.addWidget(
+            _group_header(
+                QCoreApplication.translate("SettingsDialog", "Connection"),
+                QCoreApplication.translate(
+                    "SettingsDialog",
+                    "How AgenticGIS reaches a model. Configure any mode; the one marked "
+                    "“Active” is used for chat after you Save."
+                ),
+            )
+        )
 
         track = QFrame()
         track.setObjectName("SegmentTrack")
@@ -852,11 +1051,14 @@ class SettingsDialog(QDialog):
         self.connection_tabs.setDrawBase(False)
         self.connection_tabs.setExpanding(False)
         self.connection_tabs.setUsesScrollButtons(False)
-        for label in (
+        self.connection_tabs.setIconSize(QSize(fs(8), fs(8)))   # the "active" dot
+        self.connection_tabs.setAccessibleName(QCoreApplication.translate("SettingsDialog", "Connection"))
+        self._mode_names = (
             QCoreApplication.translate("SettingsDialog", "API key"),
             QCoreApplication.translate("SettingsDialog", "Custom endpoint"),
-            QCoreApplication.translate("SettingsDialog", "CLI Agent"),
-        ):
+            QCoreApplication.translate("SettingsDialog", "CLI agent"),
+        )
+        for label in self._mode_names:
             self.connection_tabs.addTab(label)
         self.connection_tabs.currentChanged.connect(self.stack_set)
         track_row.addWidget(self.connection_tabs)
@@ -875,19 +1077,52 @@ class SettingsDialog(QDialog):
         v = QVBoxLayout(page)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(12)
-        v.addWidget(_group_header(
-            QCoreApplication.translate("SettingsDialog", "External agents"),
-            QCoreApplication.translate("SettingsDialog", "Let agent CLIs outside QGIS drive this session through a local MCP server."),
-        ))
+        v.addWidget(
+            _group_header(
+                QCoreApplication.translate("SettingsDialog", "External agents"),
+                QCoreApplication.translate(
+                    "SettingsDialog", "Let agent CLIs outside QGIS drive this session through a local MCP server."
+                ),
+            )
+        )
         card = _Card()
         self.mcp_enabled_check = _Toggle()
         self.mcp_enabled_check.setChecked(bool(self.config.get("mcp_enabled")))
         card.add_row(
             QCoreApplication.translate("SettingsDialog", "Expose QGIS tools over MCP"),
-            QCoreApplication.translate("SettingsDialog", "Claude Code, Codex, OpenCode and others can use the live QGIS session via "
-            "AgenticGIS's stdio MCP proxy (setup per CLI in the README, \"External agent "
-            "access (MCP)\"). Listens on 127.0.0.1 only; takes effect immediately."),
+            QCoreApplication.translate(
+                "SettingsDialog",
+                "Lets command-line agents such as Claude Code, Codex or OpenCode work in this QGIS session. "
+                "The README section \"External agent access (MCP)\" has the setup steps for each one. "
+                "Only programs on this computer can connect. Applied when you press Save."
+            ),
             self.mcp_enabled_check,
+        )
+        v.addWidget(card)
+        return page
+
+    # ── permissions ──────────────────────────────────────────────────────────
+    def _permissions_section(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(12)
+        v.addWidget(_group_header(
+            QCoreApplication.translate("SettingsDialog", "Permissions"),
+            QCoreApplication.translate("SettingsDialog", "What the assistant may do without asking you first."),
+        ))
+        card = _Card()
+        self.external_access_check = _Toggle()
+        self.external_access_check.setChecked(bool(self.config.get("external_access_always_allowed")))
+        card.add_row(
+            QCoreApplication.translate("SettingsDialog", "Always allow external access"),
+            QCoreApplication.translate(
+                "SettingsDialog",
+                "When on, the assistant no longer asks before it uses files, folders, databases or web "
+                "addresses outside your loaded layers, runs code that reaches them, or uses Earth Engine. "
+                "This applies to every chat. Turn it off to be asked each time again."
+            ),
+            self.external_access_check,
         )
         v.addWidget(card)
         return page
@@ -898,10 +1133,15 @@ class SettingsDialog(QDialog):
         v = QVBoxLayout(page)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(12)
-        v.addWidget(_group_header(QCoreApplication.translate("SettingsDialog", "Appearance"), QCoreApplication.translate("SettingsDialog", "Text size in the chat dock and this dialog.")))
+        v.addWidget(
+            _group_header(
+                QCoreApplication.translate("SettingsDialog", "Appearance"),
+                QCoreApplication.translate("SettingsDialog", "Text size in the chat dock and this dialog."),
+            )
+        )
         card = _Card()
-        self.font_scale_combo = _cmb(QComboBox())
-        self.font_scale_combo.setMinimumWidth(110)
+        self.font_scale_combo = _cmb(_Combo())
+        self.font_scale_combo.setMinimumWidth(fs(110))
         saved = clamp_font_scale(self.config.get("font_scale"))
         scales = sorted({0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0, saved})
         for scale in scales:
@@ -909,9 +1149,11 @@ class SettingsDialog(QDialog):
         self.font_scale_combo.setCurrentIndex(scales.index(saved))
         card.add_row(
             QCoreApplication.translate("SettingsDialog", "Font size"),
-            QCoreApplication.translate("SettingsDialog", "Follows the QGIS font size (Settings → Options → General) and scales on top "
-            "of it. New messages update right away; reload the plugin or restart QGIS to "
-            "resize what is already on screen."),
+            QCoreApplication.translate(
+                "SettingsDialog",
+                "Follows the QGIS font size (Settings → Options → General) and scales on top of it. "
+                "The chat dock is resized when you save; during a running turn, when that turn ends."
+            ),
             self.font_scale_combo,
         )
         v.addWidget(card)
@@ -968,7 +1210,21 @@ class SettingsDialog(QDialog):
         api_base_url = (
             self.api_base_url_edit.text().strip() if hasattr(self, "api_base_url_edit") else ""
         )
-        api_text = QCoreApplication.translate("SettingsDialog", "API key")
+        # Active mode: a green dot on its tab, and its "Use" button reads "✓ In use".
+        if not hasattr(self, "_active_dot"):
+            self._active_dot = _dot_icon(_SUCCESS, fs(8))
+        for index in range(self.connection_tabs.count()):
+            self.connection_tabs.setTabIcon(index, self._active_dot if index == active_index else QIcon())
+        for index, attr in enumerate(("api_use_btn", "custom_use_btn")):
+            button = getattr(self, attr, None)
+            if button is not None:
+                button.setText(
+                    "✓ " + QCoreApplication.translate("SettingsDialog", "In use") if index == active_index
+                    else QCoreApplication.translate("SettingsDialog", "Use")
+                )
+                button.setEnabled(index != active_index)
+
+        api_text = self._mode_names[0]
         self.connection_tabs.setTabText(0, active_label(0, api_text))
         self.connection_tabs.setTabToolTip(
             0,
@@ -986,7 +1242,7 @@ class SettingsDialog(QDialog):
             if hasattr(self, "custom_model_picker") else ""
         )
         custom_url = self.custom_url_edit.text().strip() if hasattr(self, "custom_url_edit") else ""
-        custom_text = QCoreApplication.translate("SettingsDialog", "Custom")
+        custom_text = self._mode_names[1]
         self.connection_tabs.setTabText(1, active_label(1, custom_text))
         self.connection_tabs.setTabToolTip(
             1,
@@ -1002,7 +1258,7 @@ class SettingsDialog(QDialog):
             if hasattr(self, "cli_model_picker") else ""
         )
         cli_path = self.cli_path_edit.text().strip() if hasattr(self, "cli_path_edit") else ""
-        cli_text = QCoreApplication.translate("SettingsDialog", "CLI Agent")
+        cli_text = self._mode_names[2]
         self.connection_tabs.setTabText(2, active_label(2, cli_text))
         self.connection_tabs.setTabToolTip(
             2,
@@ -1010,15 +1266,17 @@ class SettingsDialog(QDialog):
         )
 
     def _model_group(self, card, picker_attr):
-        """Hidden-until-connected card row holding the model picker."""
+        """Card row holding the model picker (always shown: a name can be typed without a test)."""
         picker = _ModelPickerWidget()
-        picker.setMinimumWidth(240)
+        picker.setMinimumWidth(fs(240))
         picker.modelChanged.connect(self._update_connection_tab_labels)
         setattr(self, picker_attr, picker)
         row = card.add_row(
-            QCoreApplication.translate("SettingsDialog", "Model"), QCoreApplication.translate("SettingsDialog", "Pick from the list or type a custom name, then press Enter."), picker,
+            QCoreApplication.translate("SettingsDialog", "Model"),
+            QCoreApplication.translate("SettingsDialog", "Pick from the list or type a custom name, then press Enter."),
+            picker,
         )
-        row.setVisible(False)
+        picker._btn.setAccessibleName(QCoreApplication.translate("SettingsDialog", "Model"))
         return row
 
     def _test_row(self, card, btn_attr, status_attr, mode, use_btn_attr=None):
@@ -1041,7 +1299,7 @@ class SettingsDialog(QDialog):
     @staticmethod
     def _panel_column():
         w = QWidget()
-        w.setStyleSheet("background: transparent;")
+        w.setStyleSheet(".QWidget { background: transparent; }")   # see _page
         col = QVBoxLayout(w)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(12)
@@ -1051,23 +1309,37 @@ class SettingsDialog(QDialog):
         w, col = self._panel_column()
         card = _Card()
 
-        self.provider_combo = _cmb(QComboBox())
-        self.provider_combo.setMinimumWidth(220)
+        self.provider_combo = _cmb(_Combo())
+        self.provider_combo.setMinimumWidth(fs(220))
         for p in providers.all_providers():
             self.provider_combo.addItem(p["label"], p["id"])
-        card.add_row(QCoreApplication.translate("SettingsDialog", "Provider"), QCoreApplication.translate("SettingsDialog", "Built-in API provider."), self.provider_combo)
+        card.add_row(
+            QCoreApplication.translate("SettingsDialog", "Provider"),
+            QCoreApplication.translate("SettingsDialog", "Built-in API provider."),
+            self.provider_combo,
+        )
 
         self.api_base_url_edit = _inp(QLineEdit())
-        self.api_base_url_edit.setMinimumWidth(260)
+        self.api_base_url_edit.setMinimumWidth(fs(260))
         self.api_base_url_edit.setPlaceholderText(QCoreApplication.translate("SettingsDialog", "Provider API base URL"))
         self.api_base_url_edit.textChanged.connect(self._update_connection_tab_labels)
-        card.add_row(QCoreApplication.translate("SettingsDialog", "Base URL"), QCoreApplication.translate("SettingsDialog", "Leave the default unless you use a proxy."), self.api_base_url_edit)
+        card.add_row(
+            QCoreApplication.translate("SettingsDialog", "Base URL"),
+            QCoreApplication.translate("SettingsDialog", "Leave the default unless you use a proxy."),
+            self.api_base_url_edit,
+        )
 
-        self.api_key_edit = _inp(QLineEdit())
-        self.api_key_edit.setMinimumWidth(260)
-        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        api_key_row, self.api_key_edit, self.api_key_eye = _key_field()
         self.api_key_edit.setPlaceholderText(QCoreApplication.translate("SettingsDialog", "Paste your API key here"))
-        card.add_row(QCoreApplication.translate("SettingsDialog", "API key"), QCoreApplication.translate("SettingsDialog", "Stored in your QGIS settings on this machine."), self.api_key_edit)
+        # Remember which provider the key was typed for; see _on_provider_changed.
+        self.api_key_edit.textEdited.connect(
+            lambda _text: setattr(self, "_api_key_provider", self.provider_combo.currentData())
+        )
+        self.api_key_hint = _lbl(
+            QCoreApplication.translate("SettingsDialog", "Stored in your QGIS settings on this machine."),
+            color=_TEXT_3,
+        )
+        card.add_row(QCoreApplication.translate("SettingsDialog", "API key"), self.api_key_hint, api_key_row)
 
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self._test_row(card, "api_test_btn", "api_status", config_mod.MODE_API_KEY, use_btn_attr="api_use_btn")
@@ -1080,19 +1352,27 @@ class SettingsDialog(QDialog):
         card = _Card()
 
         self.custom_url_edit = _inp(QLineEdit())
-        self.custom_url_edit.setMinimumWidth(260)
+        self.custom_url_edit.setMinimumWidth(fs(260))
         self.custom_url_edit.setPlaceholderText("https://api.example.com")
         self.custom_url_edit.textChanged.connect(self._update_connection_tab_labels)
-        card.add_row(QCoreApplication.translate("SettingsDialog", "Base URL"), QCoreApplication.translate("SettingsDialog", "Any OpenAI- or Anthropic-compatible server."), self.custom_url_edit)
+        card.add_row(
+            QCoreApplication.translate("SettingsDialog", "Base URL"),
+            QCoreApplication.translate("SettingsDialog", "Any OpenAI- or Anthropic-compatible server."),
+            self.custom_url_edit,
+        )
 
-        self.custom_key_edit = _inp(QLineEdit())
-        self.custom_key_edit.setMinimumWidth(260)
-        self.custom_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.custom_key_edit.setPlaceholderText(QCoreApplication.translate("SettingsDialog", "API key for this endpoint"))
-        card.add_row(QCoreApplication.translate("SettingsDialog", "API key"), QCoreApplication.translate("SettingsDialog", "Optional for local servers."), self.custom_key_edit)
+        custom_key_row, self.custom_key_edit, self.custom_key_eye = _key_field()
+        self.custom_key_edit.setPlaceholderText(
+            QCoreApplication.translate("SettingsDialog", "API key for this endpoint")
+        )
+        card.add_row(
+            QCoreApplication.translate("SettingsDialog", "API key"),
+            QCoreApplication.translate("SettingsDialog", "Optional for local servers."),
+            custom_key_row,
+        )
 
-        self.custom_format_combo = _cmb(QComboBox())
-        self.custom_format_combo.setMinimumWidth(220)
+        self.custom_format_combo = _cmb(_Combo())
+        self.custom_format_combo.setMinimumWidth(fs(220))
         format_labels = (
             QCoreApplication.translate("SettingsDialog", "OpenAI-compatible"),
             QCoreApplication.translate("SettingsDialog", "Anthropic-compatible"),
@@ -1103,7 +1383,13 @@ class SettingsDialog(QDialog):
         self.custom_format_combo.currentIndexChanged.connect(
             lambda _i: self._reset_model_group(config_mod.MODE_CUSTOM)
         )
-        card.add_row(QCoreApplication.translate("SettingsDialog", "Wire format"), QCoreApplication.translate("SettingsDialog", "The API shape the server speaks."), self.custom_format_combo)
+        card.add_row(
+            QCoreApplication.translate("SettingsDialog", "API format"),
+            QCoreApplication.translate(
+                "SettingsDialog", "Which style of API the server offers. Most local servers are OpenAI-compatible."
+            ),
+            self.custom_format_combo,
+        )
 
         self._test_row(
             card, "custom_test_btn", "custom_status", config_mod.MODE_CUSTOM, use_btn_attr="custom_use_btn",
@@ -1124,6 +1410,7 @@ class SettingsDialog(QDialog):
         # Agents: icon tiles. Picking one checks sign-in and loads its models.
         self.cli_scan_btn = _ghost_btn("↻")
         self.cli_scan_btn.setToolTip(QCoreApplication.translate("SettingsDialog", "Rescan for installed agent CLIs"))
+        self.cli_scan_btn.setAccessibleName(self.cli_scan_btn.toolTip())
         self.cli_scan_btn.clicked.connect(self._scan_cli_agents)
         self.cli_rescan_btn = self.cli_scan_btn   # one button; old name kept for _run_busy lists
         self.cli_scan_status = _lbl("", color=_TEXT_3)
@@ -1131,15 +1418,21 @@ class SettingsDialog(QDialog):
         self.cli_agent_list = _TileList()
         self.cli_agent_list.setFont(_mono(11))
         self.cli_agent_list.setStyleSheet(_AGENT_TILES_SS)
+        self.cli_agent_list.setAccessibleName(QCoreApplication.translate("SettingsDialog", "Agent"))
         self.cli_agent_list.currentItemChanged.connect(self._on_cli_agent_selected)
         card.add_widget(self.cli_agent_list, margins=(8, 2, 8, 2))
 
         # Status: who, sign-in result, re-check, use.
-        self.cli_agent_name = _lbl(QCoreApplication.translate("SettingsDialog", "Select an agent"), color=_TEXT, size=13)
+        self.cli_agent_name = _lbl(
+            QCoreApplication.translate("SettingsDialog", "Select an agent"), color=_TEXT, size=13
+        )
         self.cli_auth_status = _lbl(QCoreApplication.translate("SettingsDialog", "Not checked yet"), color=_TEXT_3)
         self.cli_auth_status.setWordWrap(True)
         self.cli_auth_btn = _ghost_btn("↻")
-        self.cli_auth_btn.setToolTip(QCoreApplication.translate("SettingsDialog", "Check sign-in again and reload models"))
+        self.cli_auth_btn.setToolTip(
+            QCoreApplication.translate("SettingsDialog", "Check sign-in again and reload models")
+        )
+        self.cli_auth_btn.setAccessibleName(self.cli_auth_btn.toolTip())
         self.cli_auth_btn.clicked.connect(self._check_cli_auth)
         self.cli_use_btn = QPushButton(QCoreApplication.translate("SettingsDialog", "Use"))
         self.cli_use_btn.setFont(_mono(12, QFont.Weight.DemiBold))
@@ -1153,29 +1446,35 @@ class SettingsDialog(QDialog):
         card.add_row(self.cli_agent_name, self.cli_auth_status, controls)
         self.cli_agent_warning = _lbl("", color=_WARN)
         self.cli_agent_warning.setWordWrap(True)
-        self.cli_agent_warning.setVisible(False)
-        card.add_widget(self.cli_agent_warning, margins=(16, 0, 16, 10))
+        # The whole row is hidden when there is no warning (a hidden label left an empty strip).
+        self._cli_warning_row = card.add_widget(self.cli_agent_warning, margins=(16, 0, 16, 10))
+        self._cli_warning_row.setVisible(False)
 
         self.cli_model_group = self._model_group(card, "cli_model_picker")
-        self.cli_model_group.setVisible(True)
         self.cli_model_picker.modelChanged.connect(self._refresh_cli_steps)
 
         # ─ advanced: binary path + smoke test ─
-        self._cli_adv_btn = QPushButton(QCoreApplication.translate("SettingsDialog", "Advanced  ›"))
+        # The chevron is a painted icon: a "›" / "⌄" text glyph comes from a fallback font and
+        # does not sit on the text's centre line.
+        self._cli_adv_btn = QPushButton(QCoreApplication.translate("SettingsDialog", "Advanced"))
         self._cli_adv_btn.setFlat(True)
         self._cli_adv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._cli_adv_btn.setFont(_mono(12))
+        self._cli_adv_btn.setIcon(chevron_icon(_TEXT_3, fs(10), "right"))
+        self._cli_adv_btn.setIconSize(QSize(fs(10) + 4, fs(10)))
+        self._cli_adv_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)   # icon after the text
         self._cli_adv_btn.setStyleSheet(
             f"QPushButton {{ color: {_TEXT_3}; background: transparent; border: none;"
-            f" padding: 6px 2px; text-align: left; }}"
-            f"QPushButton:hover {{ color: {_TEXT}; }}"
+            f" padding: 6px 2px; text-align: left; outline: none; }}"
+            f"QPushButton:hover, QPushButton:focus {{ color: {_TEXT}; }}"
         )
-        col.addWidget(self._cli_adv_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        # AlignAbsolute: the button's own right-to-left direction would otherwise mirror AlignLeft.
+        col.addWidget(self._cli_adv_btn, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignAbsolute)
         adv = _Card()
         adv.setVisible(False)
         self._cli_adv_btn.clicked.connect(lambda: (
             adv.setVisible(not adv.isVisible()),
-            self._cli_adv_btn.setText(QCoreApplication.translate("SettingsDialog", "Advanced  ⌄") if adv.isVisible() else QCoreApplication.translate("SettingsDialog", "Advanced  ›")),
+            self._cli_adv_btn.setIcon(chevron_icon(_TEXT_3, fs(10), "down" if adv.isVisible() else "right")),
         ))
         path_row = QHBoxLayout()
         path_row.setSpacing(6)
@@ -1183,8 +1482,10 @@ class SettingsDialog(QDialog):
         self._syncing_cli_path = False
         self._syncing_cli_selection = False
         self.cli_path_edit = _inp(QLineEdit())
-        self.cli_path_edit.setMinimumWidth(220)
-        self.cli_path_edit.setPlaceholderText(QCoreApplication.translate("SettingsDialog", "Auto-detect on PATH (leave empty)"))
+        self.cli_path_edit.setMinimumWidth(fs(220))
+        self.cli_path_edit.setPlaceholderText(
+            QCoreApplication.translate("SettingsDialog", "Auto-detect on PATH (leave empty)")
+        )
         self.cli_path_edit.editingFinished.connect(self._scan_cli_agents)
         self.cli_path_edit.textEdited.connect(self._mark_cli_path_override)
         self.cli_path_edit.textChanged.connect(self._update_connection_tab_labels)
@@ -1195,8 +1496,15 @@ class SettingsDialog(QDialog):
         self.cli_resolved_path = _lbl("", color=_TEXT_3, size=11)
         self.cli_resolved_path.setWordWrap(True)
         self.cli_resolved_path.setVisible(False)
-        adv.add_row(QCoreApplication.translate("SettingsDialog", "Command path"), self.cli_resolved_path, path_row, stretch_control=True)
-        self.cli_test_status = _lbl(QCoreApplication.translate("SettingsDialog", "Runs the CLI's version check."), color=_TEXT_3)
+        adv.add_row(
+            QCoreApplication.translate("SettingsDialog", "Command path"),
+            self.cli_resolved_path,
+            path_row,
+            stretch_control=True,
+        )
+        self.cli_test_status = _lbl(
+            QCoreApplication.translate("SettingsDialog", "Runs the CLI's version check."), color=_TEXT_3
+        )
         self.cli_test_status.setWordWrap(True)
         self.cli_test_btn = _ghost_btn(QCoreApplication.translate("SettingsDialog", "Test binary"))
         self.cli_test_btn.clicked.connect(self._test_cli_agent)
@@ -1204,8 +1512,11 @@ class SettingsDialog(QDialog):
         col.addWidget(adv)
 
         self.sub_status = _lbl(
-            QCoreApplication.translate("SettingsDialog", "Delegates to the selected local CLI. AgenticGIS never reads OAuth tokens."),
-            color=_TEXT_4, size=11,
+            QCoreApplication.translate(
+                "SettingsDialog", "Delegates to the selected local CLI. AgenticGIS never reads OAuth tokens."
+            ),
+            color=_TEXT_4,
+            size=11,
         )
         self.sub_status.setContentsMargins(4, 0, 0, 0)
         col.addWidget(self.sub_status)
@@ -1224,7 +1535,10 @@ class SettingsDialog(QDialog):
             self._current_mode() == config_mod.MODE_CLI_TOOL
             and self._selected_cli_agent_id() == getattr(self, "_cli_used_agent", None)
         )
-        self.cli_use_btn.setText(QCoreApplication.translate("SettingsDialog", "✓ In use") if in_use else QCoreApplication.translate("SettingsDialog", "Use"))
+        self.cli_use_btn.setText(
+            "✓ " + QCoreApplication.translate("SettingsDialog", "In use") if in_use
+            else QCoreApplication.translate("SettingsDialog", "Use")
+        )
         self.cli_use_btn.setEnabled(self._cli_agent_ready() and not in_use)
         self._paint_cli_agent_icons()
 
@@ -1235,15 +1549,60 @@ class SettingsDialog(QDialog):
             agent_id = item.data(Qt.ItemDataRole.UserRole)
             row = self._cli_scan_row(agent_id) or {}
             item.setIcon(_agent_icon(agent_id, row.get("label", agent_id), agent_id == used,
-                                     bool(row.get("installed"))))
+                                     bool(row.get("installed")), size=fs(36)))
 
     # ── slots ─────────────────────────────────────────────────────────────────
+    def _mode_problem(self, mode):
+        """``(title, sentence)`` saying why ``mode`` cannot be used for chat yet, or None.
+
+        One rule for "Use" (shown next to the fields) and for Save (shown for the active mode).
+        """
+        if mode == config_mod.MODE_API_KEY:
+            p = providers.get_provider(self.provider_combo.currentData()) or {}
+            # The backends fall back to the provider's environment variable, so that counts.
+            has_key = self.api_key_edit.text().strip() or os.environ.get(p.get("key_env") or "", "")
+            if p.get("id") != "ollama" and not has_key:
+                return (QCoreApplication.translate("SettingsDialog", "API key required"),
+                        QCoreApplication.translate("SettingsDialog", "Enter an API key first."))
+        elif mode == config_mod.MODE_CUSTOM:
+            if not self.custom_url_edit.text().strip():
+                return (QCoreApplication.translate("SettingsDialog", "Base URL required"),
+                        QCoreApplication.translate("SettingsDialog", "Enter a base URL first."))
+            if not self.custom_model_picker.currentText().strip():
+                return (QCoreApplication.translate("SettingsDialog", "Model required"),
+                        QCoreApplication.translate("SettingsDialog", "Choose or type a model first."))
+        return None
+
     def _use_connection_mode(self, mode):
+        problem = self._mode_problem(mode)
+        if problem:
+            self._set_status(self._panel_widgets(mode)[0], problem[1], _DANGER)
+            return
         self._set_active_connection_mode(mode)
         if mode == config_mod.MODE_API_KEY:
-            self._set_status(self.api_status, QCoreApplication.translate("SettingsDialog", "Using API key connection"), _SUCCESS)
+            self._set_status(
+                self.api_status, QCoreApplication.translate("SettingsDialog", "Using API key connection"), _SUCCESS
+            )
         elif mode == config_mod.MODE_CUSTOM:
-            self._set_status(self.custom_status, QCoreApplication.translate("SettingsDialog", "Using custom endpoint"), _SUCCESS)
+            self._set_status(
+                self.custom_status, QCoreApplication.translate("SettingsDialog", "Using custom endpoint"), _SUCCESS
+            )
+
+    def _update_key_placeholder(self):
+        """Key hints for the chosen provider. The environment-variable alternative goes under
+        the label: as a placeholder it was cut off by the field ("…OPENAI_API_KE…")."""
+        p = providers.get_provider(self.provider_combo.currentData()) or {}
+        env = p.get("key_env", "")
+        hint = QCoreApplication.translate("SettingsDialog", "Stored in your QGIS settings on this machine.")
+        if env:
+            hint += " " + QCoreApplication.translate(
+                "SettingsDialog", "Or leave it empty and set {variable}."
+            ).format(variable=env)
+        self.api_key_hint.setText(hint)
+        self.api_key_edit.setPlaceholderText(
+            QCoreApplication.translate("SettingsDialog", "No key needed") if p.get("id") == "ollama"
+            else QCoreApplication.translate("SettingsDialog", "Paste your API key here")
+        )
 
     def _on_provider_changed(self, index):
         pid = self.provider_combo.itemData(index)
@@ -1251,12 +1610,20 @@ class SettingsDialog(QDialog):
         if p:
             self.model_picker.setCurrentText(p["default_model"])
             self.api_base_url_edit.setText(p["base_url"])
-            env = p.get("key_env", "")
-            self.api_key_edit.setPlaceholderText(
-                QCoreApplication.translate("SettingsDialog", "Paste your key (or set {variable})").format(variable=env) if env else QCoreApplication.translate("SettingsDialog", "Paste your key")
-            )
+        self._update_key_placeholder()
         # Changing provider invalidates any prior successful test.
         self._reset_model_group(config_mod.MODE_API_KEY)
+        # The key in the field stays (never cleared silently), but say whose it is before it
+        # can be tested against, or saved for, a different vendor.
+        owner = providers.get_provider(getattr(self, "_api_key_provider", pid))
+        if p and owner and owner["id"] != pid and self.api_key_edit.text().strip():
+            self._set_status(
+                self.api_status,
+                QCoreApplication.translate(
+                    "SettingsDialog", "The key in the field was entered for {old}. Replace it with your {new} key."
+                ).format(old=owner["label"], new=p["label"]),
+                _WARN,
+            )
         self._update_connection_tab_labels()
 
     # ── connection test / model discovery ───────────────────────────────────────
@@ -1275,13 +1642,12 @@ class SettingsDialog(QDialog):
     def _set_status(label, text, color):
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setText(text)
-        label.setStyleSheet(f"color: {color}; background: transparent;")
+        label.setStyleSheet(_label_ss(color))
 
     def _reset_model_group(self, mode):
-        """Hide the model dropdown and clear status — forces a re-test."""
-        status, _btn, _combo, group = self._panel_widgets(mode)
-        group.setVisible(False)
-        self._set_status(status, "", _TEXT_3)
+        """Forget the last test result. The model row stays, so a name can still be typed."""
+        status, _btn, _combo, _group = self._panel_widgets(mode)
+        self._set_status(status, QCoreApplication.translate("SettingsDialog", "Not tested yet"), _TEXT_3)
 
     def _fill_models(self, picker, models):
         """Push a fresh model list into the picker, keeping the current selection."""
@@ -1332,11 +1698,11 @@ class SettingsDialog(QDialog):
         self._run_busy(fetch, done, status, QCoreApplication.translate("SettingsDialog", "Checking connection…"), [btn])
 
     def _on_models_fetched(self, mode, models, err):
-        status, _btn, picker, group = self._panel_widgets(mode)
+        status, _btn, picker, _group = self._panel_widgets(mode)
 
         if err:
-            self._set_status(status, QCoreApplication.translate("SettingsDialog", "Failed — {error}").format(
-                error=display_backend_feedback(err)
+            self._set_status(status, QCoreApplication.translate("SettingsDialog", "Failed · {error}").format(
+                error=_short_error(err)
             ), _DANGER)
             return
 
@@ -1350,17 +1716,15 @@ class SettingsDialog(QDialog):
                 ).format(count=count),
                 _SUCCESS,
             )
-            # Mark the currently saved model as "active" inside the picker
-            saved = self.config.get("model") or ""
-            picker.setActive(saved)
             self._fill_models(picker, models)
+            if count == 1 and not picker.currentText().strip():
+                picker.setCurrentText(models[0])   # the only choice: do not leave the model empty
         else:
             self._set_status(
                 status,
                 QCoreApplication.translate("SettingsDialog", "Connected · no models listed — type a model name below"),
                 _SUCCESS,
             )
-        group.setVisible(True)
         self._update_connection_tab_labels()
 
     def _browse_cli(self):
@@ -1369,7 +1733,9 @@ class SettingsDialog(QDialog):
             flt = QCoreApplication.translate("SettingsDialog", "Executables (*.exe *.cmd *.bat *.com);;All files (*)")
         else:
             flt = QCoreApplication.translate("SettingsDialog", "All files (*)")
-        path, _ = QFileDialog.getOpenFileName(self, QCoreApplication.translate("SettingsDialog", "Select agent CLI binary"), "", flt)
+        path, _ = QFileDialog.getOpenFileName(
+            self, QCoreApplication.translate("SettingsDialog", "Select agent CLI binary"), "", flt
+        )
         if path:
             agent_id = _agent_id_for_binary_path(path)
             if agent_id:
@@ -1425,7 +1791,7 @@ class SettingsDialog(QDialog):
         """
         for btn in buttons:
             btn.setEnabled(False)
-        label.setStyleSheet(f"color: {_TEXT_3}; background: transparent;")
+        label.setStyleSheet(_label_ss(_TEXT_3))
         frame = [0]
 
         def tick():
@@ -1465,7 +1831,13 @@ class SettingsDialog(QDialog):
         def done(rows, err):
             self._cli_scanning = False
             if err:
-                self._set_status(self.cli_scan_status, QCoreApplication.translate("SettingsDialog", "Scan failed · {error}").format(error=display_backend_feedback(err)), _DANGER)
+                self._set_status(
+                    self.cli_scan_status,
+                    QCoreApplication.translate("SettingsDialog", "Scan failed · {error}").format(
+                        error=display_backend_feedback(err)
+                    ),
+                    _DANGER,
+                )
                 return
             self._cli_scan_rows = rows
             self._cli_scan_performed = True
@@ -1502,13 +1874,21 @@ class SettingsDialog(QDialog):
             if row.get("installed") and (scanned or row.get("_selected_probe")):
                 status = QCoreApplication.translate("SettingsDialog", "installed")
             else:
-                status = QCoreApplication.translate("SettingsDialog", "not installed") if scanned else QCoreApplication.translate("SettingsDialog", "not scanned")
-            active = QCoreApplication.translate("SettingsDialog", " · in use") if row.get("id") == active_id else ""
+                status = (
+                    QCoreApplication.translate("SettingsDialog", "not installed")
+                    if scanned
+                    else QCoreApplication.translate("SettingsDialog", "not scanned")
+                )
+            in_use = row.get("id") == active_id
+            active = " · " + QCoreApplication.translate("SettingsDialog", "in use") if in_use else ""
             item = QListWidgetItem(row["label"].replace(" CLI", ""))
             item.setData(Qt.ItemDataRole.UserRole, row["id"])
             credentials = display_backend_feedback(row.get("credential_style", ""))
             item.setToolTip(f"{row['label']} · {status}{active}\n{credentials}".strip())
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+            # Fill the grid cell: by default the label wraps at the icon's width, and long
+            # names were then elided or cut depending on the font scale.
+            item.setSizeHint(self.cli_agent_list._tile - QSize(4, 4))
             self.cli_agent_list.addItem(item)
             # Only installed agents get a tile (plus the saved one, so it stays selectable).
             item.setHidden(not row.get("installed") and row.get("id") != selected)
@@ -1517,15 +1897,20 @@ class SettingsDialog(QDialog):
         self._select_cli_agent(selected, preserve_path_override=True)
         if scanned:
             missing = len(self._cli_scan_rows) - found
-            self.cli_scan_status.setText(
-                QCoreApplication.translate(
+            if found and missing:
+                text = QCoreApplication.translate(
                     "SettingsDialog", "{found} installed · {missing} more supported"
-                ).format(found=found, missing=missing) if found
-                else QCoreApplication.translate("SettingsDialog", "None found — install an agent CLI, or set its path under Advanced.")
-            )
+                ).format(found=found, missing=missing)
+            elif found:
+                text = QCoreApplication.translate("SettingsDialog", "{found} installed").format(found=found)
+            else:
+                text = QCoreApplication.translate(
+                    "SettingsDialog", "None found — install an agent CLI, or set its path under Advanced."
+                )
+            self.cli_scan_status.setText(text)
         else:
             self.cli_scan_status.setText(QCoreApplication.translate("SettingsDialog", "Scanning when this tab opens…"))
-        self.cli_scan_status.setStyleSheet(f"color: {_TEXT_3}; background: transparent;")
+        self.cli_scan_status.setStyleSheet(_label_ss(_TEXT_3))
         self._update_cli_agent_detail()
 
     def _seed_cli_agents(self):
@@ -1555,18 +1940,32 @@ class SettingsDialog(QDialog):
 
     def _on_cli_agent_selected(self, _current, _previous=None):
         agent_id = self._selected_cli_agent_id()
-        if agent_id != self._cli_detail_agent:
+        used = getattr(self, "_cli_used_agent", None)
+        changed = agent_id != self._cli_detail_agent
+        if changed:
             # A list rebuild (scan) re-selects the same agent — keep its state.
+            if used and self._cli_detail_agent == used:
+                # Looking at another tile must not lose the in-use agent's model and path.
+                self._cli_used_fields = self._cli_fields()
             self._cli_detail_agent = agent_id
             self._cli_auth_state = None
             self.cli_test_status.setText(QCoreApplication.translate("SettingsDialog", "Runs the CLI's version check."))
-            self._set_status(self.cli_auth_status, QCoreApplication.translate("SettingsDialog", "Not checked yet"), _TEXT_3)
+            self._set_status(
+                self.cli_auth_status, QCoreApplication.translate("SettingsDialog", "Not checked yet"), _TEXT_3
+            )
+            self.cli_auth_status.setToolTip("")
             self.cli_model_picker.setModels([], keep_current=False)
             self.cli_model_picker.setCurrentText("")
             if self._cli_agent_ready():
                 QTimer.singleShot(0, self._check_cli_auth)
         if not getattr(self, "_syncing_cli_selection", False):
             self._cli_path_is_override = False
+        if changed and agent_id == used and getattr(self, "_cli_used_fields", None):
+            model, path = self._cli_used_fields   # back on the in-use agent: restore them
+            self.cli_model_picker.setCurrentText(model)
+            if path:
+                self._cli_path_is_override = True
+                self.cli_path_edit.setText(path)
         self._update_cli_agent_detail()
         self._update_connection_tab_labels()
 
@@ -1582,7 +1981,7 @@ class SettingsDialog(QDialog):
         self.cli_agent_name.setToolTip(display_backend_feedback(row.get("credential_style", "")))
         warning = display_backend_feedback(row.get("warning", ""))
         self.cli_agent_warning.setText(warning)
-        self.cli_agent_warning.setVisible(bool(warning))
+        self._cli_warning_row.setVisible(bool(warning))
 
         scanned = getattr(self, "_cli_scan_performed", False)
         selected_probe = bool(row.get("_selected_probe"))
@@ -1592,7 +1991,9 @@ class SettingsDialog(QDialog):
         try:
             if not self._cli_path_is_override:
                 self.cli_path_edit.setText(detected)
-            self.cli_path_edit.setPlaceholderText(QCoreApplication.translate("SettingsDialog", "Auto-detect on PATH (leave empty)"))
+            self.cli_path_edit.setPlaceholderText(
+                QCoreApplication.translate("SettingsDialog", "Auto-detect on PATH (leave empty)")
+            )
         finally:
             self._syncing_cli_path = False
 
@@ -1604,7 +2005,27 @@ class SettingsDialog(QDialog):
         has_path = bool(self.cli_path_edit.text().strip())
         self.cli_test_btn.setEnabled(installed or has_path)
         self.cli_auth_btn.setEnabled(installed or has_path)
+        # A scanned agent that is gone must not keep reading "Set up previously" / "In use".
+        missing = scanned and not installed and not has_path
+        if missing:
+            self._set_status(
+                self.cli_auth_status,
+                QCoreApplication.translate(
+                    "SettingsDialog", "Not installed — install it, or set its path under Advanced."
+                ),
+                _DANGER,
+            )
+        elif getattr(self, "_cli_missing_shown", False):
+            self._set_status(
+                self.cli_auth_status, QCoreApplication.translate("SettingsDialog", "Not checked yet"), _TEXT_3
+            )
+        self._cli_missing_shown = missing
         self._refresh_cli_steps()
+
+    def _cli_fields(self):
+        """(model, override path) currently shown for the selected agent."""
+        path = self.cli_path_edit.text().strip() if self._cli_path_is_override else ""
+        return self.cli_model_picker.currentText().strip(), path
 
     def _selected_cli_backend_factory(self):
         """Return a thread-safe ``make()`` that builds the selected CLI backend.
@@ -1681,28 +2102,36 @@ class SettingsDialog(QDialog):
             self._apply_cli_auth(*result)
 
         self._run_busy(
-            work, done, self.cli_auth_status, QCoreApplication.translate("SettingsDialog", "Checking auth…"),
+            work, done, self.cli_auth_status, QCoreApplication.translate("SettingsDialog", "Checking sign-in…"),
             [self.cli_auth_btn, self.cli_test_btn, self.cli_scan_btn, self.cli_rescan_btn],
         )
 
     def _apply_cli_auth(self, state, detail, models):
         self._cli_auth_state = state
         n = len(models)
-        detail = display_backend_feedback(detail)
+        detail = str(display_backend_feedback(detail) or "")
+        # What the CLI said is not part of the "can't report" text; keep it reachable on hover.
+        self.cli_auth_status.setToolTip(detail if state not in ("ready", "login_required", "missing") else "")
         if n == 1:
-            loaded = QCoreApplication.translate("SettingsDialog", " · 1 model")
+            loaded = " · " + QCoreApplication.translate("SettingsDialog", "1 model")
         elif n:
-            loaded = QCoreApplication.translate("SettingsDialog", " · {count} models").format(count=n)
+            loaded = " · " + QCoreApplication.translate("SettingsDialog", "{count} models").format(count=n)
         else:
             loaded = ""
         if state == "ready":
-            self._set_status(self.cli_auth_status, QCoreApplication.translate("SettingsDialog", "Signed in · {detail}{models}").format(detail=detail, models=loaded), _SUCCESS)
+            self._set_status(
+                self.cli_auth_status,
+                QCoreApplication.translate("SettingsDialog", "Signed in · {detail}{models}").format(
+                    detail=detail, models=loaded
+                ),
+                _SUCCESS,
+            )
         elif state == "login_required":
             self._set_status(
                 self.cli_auth_status,
                 QCoreApplication.translate(
                     "SettingsDialog", "Not signed in · {detail}. Run the CLI in a terminal to log in, then check again."
-                ).format(detail=detail),
+                ).format(detail=detail.rstrip(". ")),
                 _WARN,
             )
         elif state == "missing":
@@ -1711,7 +2140,8 @@ class SettingsDialog(QDialog):
             self._set_status(
                 self.cli_auth_status,
                 QCoreApplication.translate(
-                    "SettingsDialog", "This CLI can't report sign-in status — continue if it works in a terminal{models}"
+                    "SettingsDialog",
+                    "This CLI can't report sign-in status — continue if it works in a terminal{models}"
                 ).format(models=loaded),
                 _TEXT_3,
             )
@@ -1729,6 +2159,7 @@ class SettingsDialog(QDialog):
 
     def _use_cli_agent(self):
         self._cli_used_agent = self._selected_cli_agent_id()
+        self._cli_used_fields = None
         self._set_active_connection_mode(config_mod.MODE_CLI_TOOL)
         self._refresh_cli_steps()
         self._update_connection_tab_labels()
@@ -1744,13 +2175,21 @@ class SettingsDialog(QDialog):
         self.stack_set(index)
 
         pid = self.config.get("provider")
+        if mode != config_mod.MODE_API_KEY or not providers.get_provider(pid):
+            # Another mode is active, so "provider" / "model" describe that one; the API key
+            # tab's own choice is kept under "api_provider" / "api_model".
+            pid = self.config.get("api_provider") or pid
+        saved_url = self.config.get("api_base_url") or ""
+        if not providers.get_provider(pid):
+            # Saved by 0.4.6 in Custom mode, which overwrote "provider": recover it from the URL.
+            pid = next((item["id"] for item in providers.all_providers() if item["base_url"] == saved_url), "")
         idx = self.provider_combo.findData(pid)
         self.provider_combo.setCurrentIndex(max(0, idx))
         p = providers.get_provider(self.provider_combo.currentData())
-        self.api_base_url_edit.setText(
-            self.config.get("api_base_url") or (p["base_url"] if p else "")
-        )
+        self.api_base_url_edit.setText(saved_url or (p["base_url"] if p else ""))
         self.api_key_edit.setText(self.config.get("api_key") or "")
+        self._api_key_provider = self.provider_combo.currentData()
+        self._update_key_placeholder()
 
         self.custom_url_edit.setText(self.config.get("custom_base_url") or "")
         self.custom_key_edit.setText(self.config.get("custom_api_key") or "")
@@ -1765,28 +2204,34 @@ class SettingsDialog(QDialog):
             self.cli_path_edit.setText(saved_cli_path)
         finally:
             self._syncing_cli_path = False
+        # The agent Save will store: the saved one until "Use" is pressed on another tile.
+        self._cli_used_agent = self.config.get("cli_tool") or "claude"
+        self._cli_used_fields = None
         self._seed_cli_agents()
-        self._select_cli_agent(self.config.get("cli_tool") or "claude")
+        self._select_cli_agent(self._cli_used_agent)
 
-        # Pre-fill saved models. If one already exists the user has connected
-        # before, so reveal the dropdown without forcing a re-test (Test
-        # connection refreshes the available list).
-        api_model = self.config.get("model") or ""
+        # Pre-fill saved models (Test connection refreshes the available list).
+        if mode == config_mod.MODE_API_KEY:
+            api_model = self.config.get("model") or ""
+        else:
+            api_model = self.config.get("api_model") or (p["default_model"] if p else "")
         self.model_picker.setCurrentText(api_model)
         self.model_picker.setActive(api_model)   # badge the saved model as active
         if api_model:
-            self.api_model_group.setVisible(True)
             self._set_status(
-                self.api_status, QCoreApplication.translate("SettingsDialog", "Test connection to refresh the model list."), _TEXT_3
+                self.api_status,
+                QCoreApplication.translate("SettingsDialog", "Test connection to refresh the model list."),
+                _TEXT_3,
             )
 
         custom_model = self.config.get("custom_model") or ""
         self.custom_model_picker.setCurrentText(custom_model)
         self.custom_model_picker.setActive(custom_model)
         if custom_model:
-            self.custom_model_group.setVisible(True)
             self._set_status(
-                self.custom_status, QCoreApplication.translate("SettingsDialog", "Test connection to refresh the model list."), _TEXT_3
+                self.custom_status,
+                QCoreApplication.translate("SettingsDialog", "Test connection to refresh the model list."),
+                _TEXT_3,
             )
 
         cli_model = self.config.get("cli_model") or ""
@@ -1794,10 +2239,13 @@ class SettingsDialog(QDialog):
         self.cli_model_picker.setActive(cli_model)
         if mode == config_mod.MODE_CLI_TOOL:
             # Set up before: unlock the steps; Check sign-in refreshes models.
-            self._cli_used_agent = self.config.get("cli_tool") or "claude"
             self._cli_auth_state = "saved"
             self._set_status(
-                self.cli_auth_status, QCoreApplication.translate("SettingsDialog", "Set up previously — check again to refresh the model list."), _TEXT_3,
+                self.cli_auth_status,
+                QCoreApplication.translate(
+                    "SettingsDialog", "Set up previously — check again to refresh the model list."
+                ),
+                _TEXT_3,
             )
         self._refresh_cli_steps()
 
@@ -1807,52 +2255,67 @@ class SettingsDialog(QDialog):
             QTimer.singleShot(0, self._scan_cli_agents)
 
     def _save_and_accept(self):
-        mode = self._current_mode()
+        """Store every tab's fields under its own keys; the mode marked Active is the one chat uses.
 
-        if mode == config_mod.MODE_API_KEY:
-            key = self.api_key_edit.text().strip()
-            pid = self.provider_combo.currentData()
-            provider_obj = providers.get_provider(pid)
-            requires_key = provider_obj is None or provider_obj.get("id") != "ollama"
-            if requires_key and not key:
-                QMessageBox.warning(self, QCoreApplication.translate("SettingsDialog", "API key required"),
-                                    QCoreApplication.translate("SettingsDialog", "Please enter an API key for the selected provider."))
-                return
-        elif mode == config_mod.MODE_CUSTOM:
-            if not self.custom_url_edit.text().strip():
-                QMessageBox.warning(self, QCoreApplication.translate("SettingsDialog", "Base URL required"),
-                                    QCoreApplication.translate("SettingsDialog", "Please enter a base URL for the custom endpoint."))
-                return
+        Only the active mode must be complete. A tab that was merely looked at keeps its edits
+        (they are saved) but does not become active without "Use".
+        """
+        mode = self._current_mode()
+        problem = self._mode_problem(mode)
+        if problem:
+            index = self._active_connection_index()
+            self._rail.setCurrentRow(0)
+            self.connection_tabs.setCurrentIndex(index)   # show the fields the message is about
+            QMessageBox.warning(self, problem[0], QCoreApplication.translate(
+                "SettingsDialog", "“{mode}” is the active connection. {problem}"
+            ).format(mode=self._mode_names[index], problem=problem[1]) + "\n\n" + QCoreApplication.translate(
+                "SettingsDialog", "To chat through another connection instead, open its tab and press “Use”."
+            ))
+            return
 
         self.config.set("connection_mode", mode)
-        if mode == config_mod.MODE_API_KEY:
-            model = self.model_picker.currentText().strip()
-            provider_obj = providers.get_provider(self.provider_combo.currentData())
-            if not model and provider_obj:
-                model = provider_obj.get("default_model", "")
-            self.config.set("provider", self.provider_combo.currentData())
-            self.config.set("api_key", self.api_key_edit.text().strip())
-            self.config.set("model", model)
-            self.config.set("api_base_url", self.api_base_url_edit.text().strip())
-        elif mode == config_mod.MODE_CUSTOM:
-            custom_model = self.custom_model_picker.currentText().strip()
-            self.config.set("provider", "custom")
-            self.config.set("custom_base_url", self.custom_url_edit.text().strip())
-            self.config.set("custom_api_key", self.custom_key_edit.text().strip())
-            self.config.set("custom_format", self.custom_format_combo.currentData())
-            self.config.set("custom_model", custom_model)
-            self.config.set("model", custom_model)
-        elif mode == config_mod.MODE_CLI_TOOL:
-            self.config.set("cli_tool", self._selected_cli_agent_id())
-            self.config.set(
-                "cli_path",
-                self.cli_path_edit.text().strip() if self._cli_path_is_override else "",
-            )
-            cli_model = self.cli_model_picker.currentText().strip()
-            self.config.set("cli_model", cli_model)
-            if cli_model:
-                self.config.set("model", cli_model)
 
+        # API key tab
+        provider_obj = providers.get_provider(self.provider_combo.currentData()) or {}
+        api_model = self.model_picker.currentText().strip() or provider_obj.get("default_model", "")
+        self.config.set("api_provider", self.provider_combo.currentData())
+        self.config.set("api_model", api_model)
+        self.config.set("api_key", self.api_key_edit.text().strip())
+        self.config.set("api_base_url", self.api_base_url_edit.text().strip())
+
+        # Custom endpoint tab
+        custom_model = self.custom_model_picker.currentText().strip()
+        self.config.set("custom_base_url", self.custom_url_edit.text().strip())
+        self.config.set("custom_api_key", self.custom_key_edit.text().strip())
+        self.config.set("custom_format", self.custom_format_combo.currentData())
+        self.config.set("custom_model", custom_model)
+
+        # CLI agent tab: the agent in use, never a tile that is only selected. Its model and
+        # path come from the form when it is the one shown, else from when it was last shown.
+        used = self._cli_used_agent
+        if self._selected_cli_agent_id() == used:
+            cli_model, cli_path = self._cli_fields()
+        elif self._cli_used_fields:
+            cli_model, cli_path = self._cli_used_fields
+        elif self.config.get("cli_tool") == used:
+            cli_model, cli_path = self.config.get("cli_model") or "", self.config.get("cli_path") or ""
+        else:
+            cli_model, cli_path = "", ""
+        self.config.set("cli_tool", used)
+        self.config.set("cli_path", cli_path)
+        self.config.set("cli_model", cli_model)
+
+        # "provider" and "model" are what the backends read for the active mode.
+        if mode == config_mod.MODE_API_KEY:
+            self.config.set("provider", self.provider_combo.currentData())
+            self.config.set("model", api_model)
+        elif mode == config_mod.MODE_CUSTOM:
+            self.config.set("provider", "custom")
+            self.config.set("model", custom_model)
+        elif cli_model:
+            self.config.set("model", cli_model)
+
+        self.config.set("external_access_always_allowed", self.external_access_check.isChecked())
         self.config.set(
             "mcp_enabled",
             self.mcp_enabled_check.isChecked(),

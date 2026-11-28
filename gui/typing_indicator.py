@@ -51,7 +51,7 @@ class TypingIndicator(QWidget):
         # Blinking terminal cursor label — dim monospace
         self.cursor_label = QLabel(_CURSOR_ON)
         self.cursor_label.setFont(ui_font(13))
-        self.cursor_label.setMinimumWidth(12)
+        self.cursor_label.setMinimumWidth(fs(12))
         self.cursor_label.setStyleSheet(
             f"color: {_TEXT_4}; background: transparent; border: none; font-size: {fs(13)}px;"
         )

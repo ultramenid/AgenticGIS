@@ -146,6 +146,15 @@ class SessionStore:
             session = self.create_session()
         return session
 
+    def session_to_evict(self):
+        """Return the session that creating one more would drop (the list keeps ``limit``), or None."""
+        sessions = sorted(
+            self._data.get("sessions", []), key=lambda s: str(s.get("updated_at") or ""), reverse=True
+        )
+        if len(sessions) < self._limit:
+            return None
+        return self._with_size_metadata(sessions[self._limit - 1])
+
     def create_session(self, name=None):
         stamp = _now()
         session = {

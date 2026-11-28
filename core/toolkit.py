@@ -16,6 +16,7 @@ its slot.
 """
 
 import io
+import math
 import os
 import re
 import tempfile
@@ -417,6 +418,7 @@ def _chart_from_data(data, chart_type, colors, title):
         "title": str(title) if title else BackendFeedback(QT_TRANSLATE_NOOP("ChartWidget", "Chart")),
         "data": rows[:limit],
         "truncated": len(rows) > limit,
+        "total_rows": len(rows),
     }
     if colors:
         result["colors"] = colors
@@ -447,15 +449,14 @@ def _resolve_chart_aggregate(aggregate, value_field):
 
 
 def _coerce_number(val):
-    """Best-effort numeric coercion; None for blanks/non-numeric values."""
+    """Best-effort numeric coercion; None for blanks/non-numeric/non-finite values."""
     if val is None or isinstance(val, bool):
         return None
-    if isinstance(val, (int, float)):
-        return float(val)
     try:
-        return float(str(val).strip())
+        num = float(val) if isinstance(val, (int, float)) else float(str(val).strip())
     except (TypeError, ValueError):
         return None
+    return num if math.isfinite(num) else None
 
 
 def _new_chart_acc():
@@ -643,7 +644,8 @@ def _calculate_statistics_for_layer(layer, field_name=None, cancel=None, pump_ev
         "total_features": layer.featureCount(),
         "valid": layer.isValid(),
         "crs": layer.crs().authid() if layer.crs().isValid() else None,
-        "geometry_type": layer.geometryType(),
+        # int: on PyQt6 the enum would be stored in the session as "GeometryType.Polygon"
+        "geometry_type": int(getattr(layer.geometryType(), "value", layer.geometryType())),
     }
 
     if not field_name:
@@ -780,6 +782,7 @@ class QgisToolkit:
         self._alg_cache = None  # caches full algorithm list
         self._cancel = _CancellationRegistry()
         self._ask_emitter = None
+        self._ask_expired_listener = None
         self._ask_user_lock = threading.Lock()
         self._ask_user_pending = None
         self._bg_task_lock = threading.Lock()
@@ -905,6 +908,16 @@ class QgisToolkit:
         """
         self._ask_emitter = emitter
 
+    def set_ask_user_expired_listener(self, listener):
+        """Register ``listener(request)``, called when a prompt times out unanswered.
+
+        It runs on the worker thread that was waiting, so a UI listener must
+        marshal to the main thread (e.g. a queued signal). ``request`` is the
+        same object the emitter received; ``is_pending_ask_user(request)`` is
+        already False when the listener runs.
+        """
+        self._ask_expired_listener = listener
+
     def ask_user(self, question, options, allow_free_text=True):
         """Toolkit implementation of the ``ask_user`` tool.
 
@@ -935,8 +948,8 @@ class QgisToolkit:
                 option_count=len(options),
             )
             return f"ask_user: options must have 2-4 items, got {len(options)}"
-        if len(options) > 4:
-            options = options[:4]
+        dropped = max(0, len(options) - 4)
+        options = options[:4]
 
         if self._ask_emitter is None:
             return {"choice": None, "free_text": None, "cancelled": True}
@@ -974,6 +987,12 @@ class QgisToolkit:
                         slot["free_text"] = None
                         slot["cancelled"] = True
                         wait_evt.set()
+                listener = self._ask_expired_listener
+                if listener is not None:
+                    try:
+                        listener(wait_evt)
+                    except Exception as exc:
+                        log_event("ask_user.expired_listener_error", error=str(exc))
         finally:
             with self._ask_user_lock:
                 payload = (
@@ -982,6 +1001,9 @@ class QgisToolkit:
                     else {"choice": None, "free_text": None, "cancelled": True}
                 )
                 self._ask_user_pending = None
+        if dropped and not payload.get("cancelled"):
+            # The card shows at most four options; tell the model the rest were never offered.
+            payload = dict(payload, note=f"Only the first 4 options were shown to the user; {dropped} were dropped.")
         return payload
 
     @staticmethod
@@ -1025,9 +1047,10 @@ class QgisToolkit:
                     "AskUserCard", "Stop this question and do not continue with that operation."
                 ),
             })
-        return normalized[:4]
+        return normalized
 
     def is_pending_ask_user(self, request):
+        """True while ``request`` is the prompt being waited on (not answered, cancelled or timed out)."""
         with self._ask_user_lock:
             pending = self._ask_user_pending
             return pending is not None and pending[0] is request and not request.is_set()
@@ -1123,22 +1146,51 @@ class QgisToolkit:
             return "gee"
         return None
 
+    @staticmethod
+    def _external_detail_lines(lines):
+        """Cap the per-target lines shown under a permission question."""
+        if len(lines) <= 6:
+            return lines
+        more = QCoreApplication.translate("ExternalAccess", "…and {count} more").format(count=len(lines) - 5)
+        return lines[:5] + [more]
+
     def _external_access_reasons(self, tool_name, args):
-        """Return the diagnostic and presentation text for the same operation."""
+        """Return (diagnostic reason, displayed reason, displayed detail lines) for one operation.
+
+        The detail lines name every target the approval covers, one per line;
+        the card shows them under the question.
+        """
         args = dict(args or {})
         if tool_name == "add_layer" and self._looks_external_reference(args.get("uri")):
             uri = args["uri"]
             return f"load external layer source: {uri}", QCoreApplication.translate(
-                "ExternalAccess", "load external layer source: {uri}"
-            ).format(uri=uri)
+                "ExternalAccess", "load a layer from a file or web address that is not in this project"
+            ), [str(uri)]
 
         if tool_name == "run_processing":
             params = args.get("params") or {}
-            for text in self._iter_strings(params):
-                if self._looks_external_reference(text):
-                    return f"use external processing path or URI: {text}", QCoreApplication.translate(
-                        "ExternalAccess", "use external processing path or URI: {path}"
-                    ).format(path=text)
+            items = params.items() if isinstance(params, dict) else [("", params)]
+            targets = {}  # path -> written to (an OUTPUT parameter), in first-seen order
+            for key, value in items:
+                is_output = "OUTPUT" in str(key).upper()
+                for text in self._iter_strings(value):
+                    if self._looks_external_reference(text):
+                        targets[text] = targets.get(text, False) or is_output
+            if targets:
+                read_line = QCoreApplication.translate("ExternalAccess", "Read: {path}")
+                write_line = QCoreApplication.translate("ExternalAccess", "Write: {path}")
+                return (
+                    "use external processing path or URI: " + ", ".join(
+                        f"{path} (write)" if written else path for path, written in targets.items()
+                    ),
+                    QCoreApplication.translate(
+                        "ExternalAccess", "use files or web addresses that are not layers in this project"
+                    ),
+                    self._external_detail_lines([
+                        (write_line if written else read_line).format(path=path)
+                        for path, written in targets.items()
+                    ]),
+                )
 
         if tool_name == "run_pyqgis":
             code = args.get("code") or ""
@@ -1146,19 +1198,29 @@ class QgisToolkit:
             # the confirm_external_access popup or the
             # external_access_always_allowed config). Agent-authored code can
             # no longer self-grant access by writing ALLOW_EXTERNAL_ACCESS=True.
-            for match in self._STRING_LITERAL_RE.finditer(code):
-                value = match.group("value")
-                if self._looks_external_reference(value):
-                    return f"run PyQGIS code that references external path or URI: {value}", QCoreApplication.translate(
-                        "ExternalAccess", "run PyQGIS code that references external path or URI: {path}"
-                    ).format(path=value)
+            values = list(dict.fromkeys(
+                match.group("value") for match in self._STRING_LITERAL_RE.finditer(code)
+                if self._looks_external_reference(match.group("value"))
+            ))
+            if values:
+                return (
+                    "run PyQGIS code that references external path or URI: " + ", ".join(values),
+                    QCoreApplication.translate(
+                        "ExternalAccess",
+                        "run code that uses files or web addresses that are not layers in this project"
+                    ),
+                    self._external_detail_lines(values),
+                )
             for marker in self._EXTERNAL_CODE_MARKERS:
                 if marker in code:
                     return (
                         f"run PyQGIS code that may access files, URLs, or sources outside loaded layers ({marker})",
-                        QCoreApplication.translate("ExternalAccess",
-                            "run PyQGIS code that may access files, URLs, or sources outside loaded layers ({marker})"
-                        ).format(marker=marker),
+                        QCoreApplication.translate(
+                            "ExternalAccess",
+                            "run code that may read or write files or web addresses"
+                            " that are not layers in this project"
+                        ),
+                        [],
                     )
 
         if tool_name == "web_fetch":
@@ -1166,7 +1228,7 @@ class QgisToolkit:
             if isinstance(url, str) and url.lower().startswith(("http://", "https://")):
                 return f"fetch external URL: {url}", QCoreApplication.translate(
                     "ExternalAccess", "fetch external URL: {url}"
-                ).format(url=url)
+                ).format(url=url), []
 
         if tool_name == "gee_dataset_info":
             ds = args.get("dataset_id") or ""
@@ -1175,24 +1237,31 @@ class QgisToolkit:
                 return (
                     f"fetch Earth Engine dataset metadata from the public STAC catalog for '{dataset}'",
                     QCoreApplication.translate(
-                        "ExternalAccess", "fetch Earth Engine dataset metadata from the public STAC catalog for '{dataset}'"
+                        "ExternalAccess", "look up the Earth Engine dataset '{dataset}' in Google's public catalog"
                     ).format(dataset=dataset),
+                    [],
                 )
 
-        if tool_name == "gee_add_layer":
-            return (
-                "run an Earth Engine expression and add the result to the canvas",
-                QCoreApplication.translate(
-                    "ExternalAccess", "run an Earth Engine expression and add the result to the canvas"
-                ),
-            )
-
-        if tool_name == "gee_animation":
+        if tool_name in ("gee_add_layer", "gee_animation"):
+            # Name what will run: the layer name and the start of the expression (it holds the dataset id).
+            details = [str(args["name"])] if args.get("name") else []
+            code = " ".join(str(args.get("code") or "").split())
+            if code:
+                details.append(code if len(code) <= 200 else code[:200] + "…")
+            if tool_name == "gee_add_layer":
+                return (
+                    "run an Earth Engine expression and add the result to the canvas",
+                    QCoreApplication.translate(
+                        "ExternalAccess", "run an Earth Engine expression and add the result to the canvas"
+                    ),
+                    details,
+                )
             return (
                 "run an Earth Engine expression and build an animated GIF timelapse",
                 QCoreApplication.translate(
                     "ExternalAccess", "run an Earth Engine expression and build an animated GIF timelapse"
                 ),
+                details,
             )
 
         return None
@@ -1207,7 +1276,7 @@ class QgisToolkit:
         reasons = self._external_access_reasons(tool_name, args)
         if reasons is None:
             return None
-        reason, display_reason = reasons
+        reason, display_reason, details = reasons
         if self.config and self.config.get("external_access_always_allowed", False):
             log_event("external_access.allowed", tool=tool_name, reason=reason, permanent=True)
             return None
@@ -1223,6 +1292,7 @@ class QgisToolkit:
         options = [
             {
                 "label": "Allow once",
+                "role": "allow",
                 "display_label": QCoreApplication.translate("ExternalAccess", "Allow once"),
                 "description": QCoreApplication.translate(
                     "ExternalAccess", "Permit this operation, then ask again next time."
@@ -1230,13 +1300,17 @@ class QgisToolkit:
             },
             {
                 "label": "Always allow",
+                "role": "allow",
                 "display_label": QCoreApplication.translate("ExternalAccess", "Always allow"),
                 "description": QCoreApplication.translate(
-                    "ExternalAccess", "Permit external access now and remember this choice."
+                    "ExternalAccess",
+                    "Stop asking: allow every file, web address, code and Earth Engine request,"
+                    " in all chats, until you turn this off in Settings."
                 ),
             },
             {
                 "label": "Deny",
+                "role": "deny",
                 "display_label": QCoreApplication.translate("ExternalAccess", "Deny"),
                 "description": QCoreApplication.translate(
                     "ExternalAccess", "Block this operation and keep analysis inside loaded layers."
@@ -1247,19 +1321,23 @@ class QgisToolkit:
             # Insert session-level approval for GEE tools before "Always allow"
             options.insert(1, {
                 "label": "Allow all GEE tools for this session",
+                "role": "allow",
                 "display_label": QCoreApplication.translate("ExternalAccess", "Allow all GEE tools for this session"),
                 "description": QCoreApplication.translate(
                     "ExternalAccess", "Permit all Earth Engine operations during this chat session."
                 ),
             })
 
+        # The card shows the first line as the question and the rest as the list of targets.
+        display_question = "\n".join([
+            QCoreApplication.translate("ExternalAccess", "Allow AgenticGIS to {reason}?").format(reason=display_reason),
+            *details,
+        ])
         answer = self._ask_user(
             f"Allow AgenticGIS to {reason}?",
             options,
             allow_free_text=False,
-            display_question=QCoreApplication.translate(
-                "ExternalAccess", "Allow AgenticGIS to {reason}?"
-            ).format(reason=display_reason),
+            display_question=display_question,
         )
         if isinstance(answer, str):
             log_event("external_access.permission_error", tool=tool_name, error=answer)
@@ -1606,6 +1684,7 @@ class QgisToolkit:
                     "fps": setup["fps"],
                     "dimensions": setup["dimensions"],
                     "frame_labels": setup.get("frame_labels"),
+                    "labels_burned": task.labels_burned,
                 }
 
             worker_result = self._run_qgs_task(
@@ -3819,6 +3898,7 @@ class QgisToolkit:
             self.fps = fps
             self.dimensions = dimensions
             self.frame_labels = frame_labels
+            self.labels_burned = False  # True once frame_labels are drawn into the GIF file itself
 
             self.result_data = None
             self.error_msg = None
@@ -3937,6 +4017,7 @@ class QgisToolkit:
             if self.frame_labels and self.gif_path and os.path.exists(self.gif_path):
                 try:
                     self._burn_labels_into_gif()
+                    self.labels_burned = True
                 except Exception:  # noqa: BLE001  # nosec B110
                     pass  # Labels are optional; don't fail the whole operation
 
@@ -3969,7 +4050,10 @@ class QgisToolkit:
             try:
                 font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 20)
             except Exception:
-                font = ImageFont.load_default()
+                try:
+                    font = ImageFont.load_default(size=20)  # Pillow >= 10.1; readable off macOS too
+                except TypeError:
+                    font = ImageFont.load_default()
 
             modified_frames = []
             for idx, frame in enumerate(frames):
@@ -4186,6 +4270,7 @@ class QgisToolkit:
             "fps": setup["fps"],
             "dimensions": setup["dimensions"],
             "frame_labels": setup.get("frame_labels"),
+            "labels_burned": task.labels_burned,
         }
         return self._gee_animation_finish(worker_result)
 
@@ -5410,6 +5495,7 @@ class QgisToolkit:
             "aggregate": agg,
             "scanned_features": scanned,
             "truncated": scanned >= DEFAULT_FEATURE_SCAN_LIMIT,
+            "total_rows": len(groups),  # categories before the top-20 cut
         }
         if value_field:
             result["value_field"] = value_field
@@ -5432,7 +5518,8 @@ class QgisToolkit:
             "total_features": layer.featureCount(),
             "valid": layer.isValid(),
             "crs": layer.crs().authid() if layer.crs().isValid() else None,
-            "geometry_type": layer.geometryType(),
+            # int: on PyQt6 the enum would be stored in the session as "GeometryType.Polygon"
+            "geometry_type": int(getattr(layer.geometryType(), "value", layer.geometryType())),
         }
 
         if field_name:

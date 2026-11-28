@@ -7,25 +7,33 @@ mode (default) and respects QGIS's own theme via neutral grays.
 
 import html
 import json
+import math
 import sys
 import threading
 import time
 from collections import deque
 
 from qgis.gui import QgsDockWidget
-from qgis.PyQt.QtCore import QCoreApplication, QLocale, Qt, QEvent, QThread, pyqtSignal, QTimer
-from qgis.PyQt.QtGui import QFont, QTextCursor, QTextDocument
+from qgis.PyQt.QtCore import (
+    QCoreApplication, QLocale, QPoint, QRectF, QSize, Qt, QEvent, QThread, pyqtSignal, QTimer,
+)
+from qgis.PyQt.QtGui import (
+    QColor, QFont, QFontMetricsF, QPainter, QTextCursor, QTextDocument, QTextOption,
+)
 from qgis.PyQt.QtWidgets import (
+    QApplication,
     QBoxLayout,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QTextEdit,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -47,9 +55,10 @@ from .message_bubble import MessageContainer
 from .stats_widget import StatsWidget
 from .typing_indicator import TypingIndicator
 from .ask_user_card import AskUserCard
-from .formatting import format_elapsed
+from .formatting import format_elapsed, format_relative_time, humanize_tool_name
 from .session_popup import SessionPopup
 from .theme import (
+    chevron_icon,
     fs,
     ui_font,
     sans_family,
@@ -69,6 +78,7 @@ from .theme import (
     DOCK_WARN as _WARN,
     DOCK_SUCCESS as _SUCCESS,
     DOCK_DANGER as _DANGER,
+    TOOLTIP_QSS,
 )
 _STREAM_COALESCE_INTERVAL_S = 0.008   # ~120fps — tight enough to feel instant
 _STREAM_COALESCE_MAX_CHARS = 4096     # smaller burst ceiling for finer granularity
@@ -80,6 +90,58 @@ _BUFFER_DROP_COUNT = 500
 _MAX_TURN_TEXT_CHARS = 200_000
 _MAX_THINKING_TEXT_CHARS = 50_000
 _MAX_PASTE_CHARS = 20_000  # warn before pasting blocks larger than this
+
+
+class _ElidedLabel(QLabel):
+    """One-line label that paints "…" when it is too narrow; ``text()`` keeps the full string."""
+
+    def __init__(self, color, font):
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setFont(font)
+        self._color = QColor(color)
+
+    def set_color(self, color):
+        self._color = QColor(color)
+        self.update()
+
+    def natural_width(self):
+        # Not sizeHint(): QLabel folds a fixed width into it, and _fit_status sets one.
+        return self.fontMetrics().horizontalAdvance(self.text()) + 2
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def paintEvent(self, event):
+        option = QTextOption(Qt.AlignmentFlag.AlignVCenter)
+        option.setWrapMode(QTextOption.WrapMode.NoWrap)
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width())
+        painter = QPainter(self)
+        painter.setPen(self._color)
+        painter.drawText(QRectF(self.rect()), text, option)
+        painter.end()
+
+
+class _ComposerInput(QTextEdit):
+    """Chat input. Every paste route (shortcut, context menu, middle click, drop) passes one size check."""
+
+    def insertFromMimeData(self, source):
+        count = len(source.text()) if source.hasText() else 0
+        if count > _MAX_PASTE_CHARS:
+            reply = QMessageBox.question(
+                self,
+                QCoreApplication.translate("ChatDock", "Large paste"),
+                QCoreApplication.translate(
+                    "ChatDock",
+                    "You are pasting {count} characters.\n\n"
+                    "A message this long is slower and uses more of the model's context. Paste anyway?"
+                ).format(count=QLocale().toString(count)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        super().insertFromMimeData(source)
 
 
 class ChatWorker(QThread):
@@ -230,6 +292,7 @@ class ChatWorker(QThread):
 
 class ChatDock(QgsDockWidget):
     _ask_user_signal = pyqtSignal(str, object, bool, object)
+    _ask_user_expired_signal = pyqtSignal(object)
 
     def __init__(
         self,
@@ -286,7 +349,10 @@ class ChatDock(QgsDockWidget):
         self._current_text_truncated = False
         self._ask_user_card = None
         self._ask_user_payload = None
+        self._ask_user_request = None      # toolkit request the visible card belongs to (None: agent question)
+        self._ask_user_question = ""
         self._scroll_locked = False
+        self._follow_layout_until = 0.0    # monotonic deadline for following freshly laid-out content
         self._programmatic_scroll = False
         self._status_phase = 0
         self._status_text = QCoreApplication.translate("ChatDock", "Ready")
@@ -296,7 +362,8 @@ class ChatDock(QgsDockWidget):
         self._status_spinning = False
         self._status_started_at = time.monotonic()
         self._status_session_name = self._default_session_title
-        self._last_escape_press_at = 0.0
+        self._setup_problem = ""           # translated reason the backend cannot run yet ("" = ready)
+        self._ui_rebuild_pending = False   # text size changed mid-turn; rebuild when the turn ends
         self._build_ui()
         self._status_timer = QTimer(self)
         self._status_timer.setInterval(120)
@@ -304,12 +371,17 @@ class ChatDock(QgsDockWidget):
         self._stream_render_timer = QTimer(self)
         self._stream_render_timer.setSingleShot(True)
         self._stream_render_timer.timeout.connect(self._flush_stream_render)
-        self._set_status(QCoreApplication.translate("ChatDock", "Ready"), _SUCCESS, icon="●")
+        self._set_idle_status()
         self._ask_user_signal.connect(self._show_toolkit_ask_user, QUEUED_CONNECTION)
+        # The toolkit reports a timed-out prompt from its worker thread: queue it to the UI thread.
+        self._ask_user_expired_signal.connect(self._on_ask_user_expired, QUEUED_CONNECTION)
         if self._toolkit is not None:
             self._toolkit.set_ask_user_emitter(
                 self._emit_ask_user_threadsafe
             )
+            set_expired = getattr(self._toolkit, "set_ask_user_expired_listener", None)
+            if set_expired is not None:
+                set_expired(self._ask_user_expired_signal.emit)
         self.refresh_composer()
         self._restore_active_session()
 
@@ -322,8 +394,11 @@ class ChatDock(QgsDockWidget):
             }}
         """)
 
+        # Scoped by object name: a selector-less rule would also restyle every tooltip, menu
+        # and message box raised from a child.
         container = QWidget()
-        container.setStyleSheet(f"background-color: {_CANVAS};")
+        container.setObjectName("AgenticDockBody")
+        container.setStyleSheet(f"QWidget#AgenticDockBody {{ background-color: {_CANVAS}; }}" + TOOLTIP_QSS)
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -334,13 +409,29 @@ class ChatDock(QgsDockWidget):
         top.setContentsMargins(16, 10, 10, 10)
         top.setSpacing(4)
 
-        self.status = QLabel()
-        self.status.setTextFormat(Qt.TextFormat.RichText)
-        self.status.setStyleSheet("background: transparent; padding-right: 4px;")
-        self.status.setFont(ui_font(13))
-        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.status.setMinimumHeight(fs(16))
-        top.addWidget(self.status, 1)
+        # Status = mark + session name + state. The state keeps its natural width and the
+        # session name elides into what is left (_fit_status), so a narrow dock never hides
+        # what the agent is doing. Ignored: the status must not force the dock wider.
+        status_wrap = QWidget()
+        self._status_wrap = status_wrap
+        status_wrap.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status_wrap.setMinimumHeight(fs(16))
+        status_row = QHBoxLayout(status_wrap)
+        status_row.setContentsMargins(0, 0, 4, 0)
+        status_row.setSpacing(6)
+        self._status_mark = QLabel()
+        self._status_mark.setTextFormat(Qt.TextFormat.RichText)
+        self._status_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_mark.setFixedWidth(fs(14))  # fixed, so the name does not shift between ● / spinner / !
+        self.status = _ElidedLabel(_TEXT, ui_font(13, QFont.Weight.DemiBold))  # session name
+        self._status_sep = QLabel("·")
+        self._status_sep.setFont(ui_font(12))
+        self._status_sep.setStyleSheet(f"color: {_TEXT_4};")
+        self._status_state = _ElidedLabel(_TEXT_3, ui_font(12))
+        for part in (self._status_mark, self.status, self._status_sep, self._status_state):
+            status_row.addWidget(part)
+        status_row.addStretch(1)
+        top.addWidget(status_wrap, 1)
 
         controls = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self._top_bar_controls = controls
@@ -348,7 +439,10 @@ class ChatDock(QgsDockWidget):
         settings_label = QCoreApplication.translate("ChatDock", "Settings")
         for label, tip in (
             (settings_label, settings_label),
-            (QCoreApplication.translate("ChatDock", "Sessions ⌄"), QCoreApplication.translate("ChatDock", "Chat sessions")),
+            (
+                QCoreApplication.translate("ChatDock", "Sessions ⌄"),
+                QCoreApplication.translate("ChatDock", "Chat sessions"),
+            ),
         ):
             btn = QPushButton(label)
             btn.setToolTip(tip)
@@ -358,21 +452,28 @@ class ChatDock(QgsDockWidget):
             btn.setStyleSheet(f"""
                 QPushButton {{
                     font-size: {fs(12)}px;
-                    border: none;
+                    border: 1px solid transparent;
                     border-radius: 6px;
                     background: transparent;
                     color: {_TEXT_3};
-                    padding: 0px 10px;
+                    padding: 0px 9px;
                 }}
                 QPushButton:hover {{
                     background-color: {_SURFACE_2};
                     color: {_TEXT};
                 }}
+                QPushButton:focus {{ border-color: {_BLUE}; }}
             """)
             controls.addWidget(btn)
 
         self._settings_btn = controls.itemAt(0).widget()
         self._session_btn = controls.itemAt(1).widget()
+        # The "⌄" glyph comes from a fallback font and sits below the text's centre line, so
+        # drop it from the (translated) label and paint the chevron as a trailing icon.
+        self._session_btn.setText(self._session_btn.text().replace("⌄", "").strip())
+        self._session_btn.setIcon(chevron_icon(_TEXT_3, fs(10)))
+        self._session_btn.setIconSize(QSize(fs(10) + 4, fs(10)))
+        self._session_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         top.addLayout(controls)
         self._settings_btn.clicked.connect(self._open_settings)
         self._session_btn.clicked.connect(self._show_session_popup)
@@ -401,12 +502,12 @@ class ChatDock(QgsDockWidget):
                 margin: 4px 2px 4px 0;
             }}
             QScrollBar::handle:vertical {{
-                background: {_BORDER};
+                background: {_TEXT_4};
                 border-radius: 3px;
                 min-height: 30px;
             }}
             QScrollBar::handle:vertical:hover {{
-                background: {_TEXT_3};
+                background: {_TEXT_2};
             }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
                 height: 0;
@@ -414,7 +515,8 @@ class ChatDock(QgsDockWidget):
         """)
 
         self.transcript_widget = QWidget()
-        self.transcript_widget.setStyleSheet(f"background-color: {_CANVAS};")
+        self.transcript_widget.setObjectName("AgenticTranscript")
+        self.transcript_widget.setStyleSheet(f"QWidget#AgenticTranscript {{ background-color: {_CANVAS}; }}")
         self.transcript_layout = QVBoxLayout(self.transcript_widget)
         self.transcript_layout.setContentsMargins(0, 16, 0, 16)
         self.transcript_layout.setSpacing(16)
@@ -423,27 +525,55 @@ class ChatDock(QgsDockWidget):
         self.scroll.setWidget(self.transcript_widget)
         layout.addWidget(self.scroll, 1)
         self.scroll.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
+        self.scroll.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
         # Clamp transcript width to viewport — prevents any child widget from
         # forcing horizontal overflow and unwanted sideways scrolling.
         self.scroll.viewport().installEventFilter(self)
 
+        # -- First-run hint, shown over the transcript while it has no messages -- #
+        self._empty_hint = QWidget(self.scroll)
+        hint_layout = QVBoxLayout(self._empty_hint)
+        hint_layout.setContentsMargins(24, 0, 24, 0)
+        hint_layout.setSpacing(12)
+        hint_layout.addStretch(1)
+        self._empty_hint_label = QLabel()
+        self._empty_hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._empty_hint_label.setWordWrap(True)
+        self._empty_hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_hint_label.setFont(ui_font(13))
+        self._empty_hint_label.setStyleSheet(f"color: {_TEXT_3};")
+        hint_layout.addWidget(self._empty_hint_label)
+        self._empty_hint_btn = QPushButton(QCoreApplication.translate("ChatDock", "Settings"))
+        self._empty_hint_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._empty_hint_btn.setMinimumHeight(max(28, fs(12) + 12))
+        self._empty_hint_btn.setStyleSheet(f"""
+            QPushButton {{
+                font-size: {fs(12)}px; font-weight: 600;
+                border: 1px solid {_ACCENT}; border-radius: 6px;
+                background: {_ACCENT}; color: {_CANVAS};
+                padding: 0px 14px;
+            }}
+            QPushButton:hover {{ background: {_ACCENT_HOV}; }}
+            QPushButton:focus {{ border-color: {_BLUE}; }}
+        """)
+        self._empty_hint_btn.clicked.connect(self._open_settings)
+        hint_layout.addWidget(self._empty_hint_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        hint_layout.addStretch(1)
+        self._update_empty_state()
+
         # -- Composer card: input on top, chips + send/stop underneath ------ #
         input_wrap = QWidget()
         self._input_wrap = input_wrap  # kept for layout lookups in _show_ask_user
-        input_wrap.setStyleSheet(f"background-color: {_CANVAS};")
+        input_wrap.setObjectName("AgenticComposerWrap")
+        input_wrap.setStyleSheet(f"QWidget#AgenticComposerWrap {{ background-color: {_CANVAS}; }}")
         input_bar = QVBoxLayout(input_wrap)
         input_bar.setContentsMargins(10, 6, 10, 10)
         input_bar.setSpacing(0)
 
         composer = QFrame()
+        self._composer = composer
         composer.setObjectName("Composer")
-        composer.setStyleSheet(f"""
-            QFrame#Composer {{
-                background-color: {_SURFACE};
-                border: 1px solid {_BORDER};
-                border-radius: 12px;
-            }}
-        """)
+        composer.setStyleSheet(self._composer_style(_BORDER))
         composer_layout = QVBoxLayout(composer)
         composer_layout.setContentsMargins(12, 8, 8, 8)
         composer_layout.setSpacing(6)
@@ -454,16 +584,13 @@ class ChatDock(QgsDockWidget):
         input_frame.setStyleSheet("QFrame#ComposerInput { background: transparent; border: none; }")
         self._input_frame = input_frame
         self._input_min_h = 28
-        self._input_max_h = 140
         self._input_frame_min_h = 30
-        self._input_frame_max_h = 150
         input_frame.setMinimumHeight(self._input_frame_min_h)
-        input_frame.setMaximumHeight(self._input_frame_max_h)
         field_row = QHBoxLayout(input_frame)
         field_row.setContentsMargins(0, 0, 0, 0)
         field_row.setSpacing(0)
 
-        self.input = QTextEdit()
+        self.input = _ComposerInput()
         self.input.setPlaceholderText(QCoreApplication.translate("ChatDock", "Ask AgenticGIS…  (↑ for history)"))
         self.input.setAcceptRichText(False)
         self.input.setTabChangesFocus(True)
@@ -483,7 +610,7 @@ class ChatDock(QgsDockWidget):
                 background: transparent;
                 color: {_TEXT};
                 padding: 0px;
-                selection-background-color: {_BORDER};
+                selection-background-color: {_BLUE};
             }}
             QTextEdit QScrollBar:vertical {{
                 background: transparent;
@@ -491,12 +618,16 @@ class ChatDock(QgsDockWidget):
                 margin: 2px 0 2px 0;
             }}
             QTextEdit QScrollBar::handle:vertical {{
-                background: {_BORDER};
+                background: {_TEXT_4};
                 border-radius: 2px;
                 min-height: 18px;
             }}
+            QTextEdit QScrollBar::add-line:vertical, QTextEdit QScrollBar::sub-line:vertical {{
+                height: 0;
+            }}
         """)
         self.input.textChanged.connect(self._resize_input)
+        self.input.textChanged.connect(self._update_send_enabled)
         self._resize_input()
         field_row.addWidget(self.input, 1, Qt.AlignmentFlag.AlignVCenter)
         composer_layout.addWidget(input_frame)
@@ -514,34 +645,39 @@ class ChatDock(QgsDockWidget):
         self.send_btn = QPushButton("↑")
         self.send_btn.setToolTip(QCoreApplication.translate("ChatDock", "Send (Enter) · New line (Shift+Enter)"))
         self.send_btn.setAccessibleName(self.send_btn.toolTip())
-        self.send_btn.setFixedSize(28, 28)
+        # Same height as the chips beside it, so the glyph keeps its room at large text sizes.
+        action = max(28, fs(11) + 10)
+        self.send_btn.setFixedSize(action, action)
         self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_btn.setStyleSheet(f"""
             QPushButton {{
-                font-size: {fs(15)}px; font-weight: 700;
-                border: none; border-radius: 14px;
+                font-size: {action // 2}px; font-weight: 700;
+                border: 2px solid {_ACCENT}; border-radius: {action // 2}px;
                 background: {_ACCENT}; color: {_CANVAS};
             }}
-            QPushButton:hover {{ background-color: {_ACCENT_HOV}; }}
-            QPushButton:pressed {{ background-color: {_ACCENT_DIM}; }}
-            QPushButton:disabled {{ background-color: {_BORDER}; color: {_TEXT_3}; }}
+            QPushButton:hover {{ background-color: {_ACCENT_HOV}; border-color: {_ACCENT_HOV}; }}
+            QPushButton:pressed {{ background-color: {_ACCENT_DIM}; border-color: {_ACCENT_DIM}; }}
+            QPushButton:disabled {{ background-color: {_BORDER}; border-color: {_BORDER}; color: {_TEXT_3}; }}
+            QPushButton:focus {{ border-color: {_BLUE}; }}
         """)
         self.send_btn.clicked.connect(self._on_send)
+        self._update_send_enabled()
         chip_row.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.stop_btn = QPushButton("■")
         self.stop_btn.setToolTip(QCoreApplication.translate("ChatDock", "Stop (Esc)"))
         self.stop_btn.setAccessibleName(self.stop_btn.toolTip())
-        self.stop_btn.setFixedSize(28, 28)
+        self.stop_btn.setFixedSize(action, action)
         self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_btn.setStyleSheet(f"""
             QPushButton {{
-                font-size: {fs(10)}px;
-                border: 1px solid {_BORDER}; border-radius: 14px;
+                font-size: {action * 5 // 14}px;
+                border: 1px solid {_DANGER}; border-radius: {action // 2}px;
                 background: {_SURFACE_2}; color: {_DANGER};
             }}
-            QPushButton:hover {{ border-color: {_DANGER}; }}
-            QPushButton:disabled {{ color: {_TEXT_3}; }}
+            QPushButton:hover {{ background: {_BORDER}; }}
+            QPushButton:disabled {{ color: {_TEXT_3}; border-color: {_BORDER}; }}
+            QPushButton:focus {{ border-color: {_BLUE}; }}
         """)
         self.stop_btn.clicked.connect(self._on_stop)
         self.stop_btn.setEnabled(False)
@@ -557,6 +693,7 @@ class ChatDock(QgsDockWidget):
         # Install event filter on the input widget so Enter-to-send works
         self.input.installEventFilter(self)
         self.input.viewport().installEventFilter(self)
+        status_wrap.installEventFilter(self)  # refit the status when its width changes
 
     def _make_chip(self):
         chip = QPushButton("")
@@ -572,6 +709,7 @@ class ChatDock(QgsDockWidget):
                 padding: 0px 9px; font-size: {fs(11)}px;
             }}
             QPushButton:hover {{ color: {_TEXT}; border-color: {_TEXT_3}; }}
+            QPushButton:focus {{ border-color: {_BLUE}; }}
         """)
         chip.clicked.connect(self._open_settings)
         return chip
@@ -585,7 +723,9 @@ class ChatDock(QgsDockWidget):
             if mode in (config_mod.MODE_CLI_TOOL, config_mod.MODE_SUBSCRIPTION):
                 return f"CLI · {cfg.get('cli_tool') or 'claude'}", cfg.get("cli_model") or ""
             if mode == config_mod.MODE_CUSTOM:
-                return (QCoreApplication.translate("ChatDock", "Custom endpoint") if display else "Custom endpoint"), cfg.get("custom_model") or cfg.get("model") or ""
+                return (
+                    QCoreApplication.translate("ChatDock", "Custom endpoint") if display else "Custom endpoint"
+                ), cfg.get("custom_model") or cfg.get("model") or ""
             provider = providers.get_provider(cfg.get("provider")) or {}
             return provider.get("label") or "API", cfg.get("model") or ""
         except Exception:
@@ -601,12 +741,125 @@ class ChatDock(QgsDockWidget):
             )
             chip.setAccessibleName(text)
         self._fit_composer_labels()
+        if self.isVisible():
+            self._refresh_setup_state()
+
+    def rebuild_ui(self):
+        """Rebuild every widget at the current text size, keeping the session and the draft.
+
+        Font sizes are baked into widgets when they are built, so a changed "Font size" setting
+        would otherwise leave the dock at mixed sizes until QGIS restarts. While a turn or a
+        question is active this defers itself to the end of the turn and returns False.
+        """
+        if self._worker is not None or self._ask_user_card is not None:
+            self._ui_rebuild_pending = True
+            return False
+        self._ui_rebuild_pending = False
+        draft = self.input.toPlainText()
+        self._save_current_session(immediate=True)
+        old = self.widget()
+        self._build_ui()  # setWidget() only detaches the previous container
+        old.deleteLater()
+        self.refresh_composer()
+        self._restore_active_session()  # re-creates the transcript at the new size
+        self.input.setPlainText(draft)
+        self.input.moveCursor(QTextCursor.MoveOperation.End)
+        self.input.setFocus(Qt.FocusReason.OtherFocusReason)
+        return True
 
     def _fit_composer_labels(self):
-        # Reserve the composer margins, both action buttons and chip padding.
-        width = max(12, min(150, (self.width() - 120) // 2))
-        for chip, text in zip((self._conn_chip, self._model_chip), self._composer_labels):
-            chip.setText(chip.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, width))
+        # Reserve the composer margins, the action button and chip padding.
+        budget = max(24, self.width() - 100 - self.send_btn.width())
+        metrics = self._conn_chip.fontMetrics()
+        conn, model = self._composer_labels
+        conn = metrics.elidedText(conn, Qt.TextElideMode.ElideRight, min(150, budget // 2))
+        self._conn_chip.setText(conn)
+        # The model gets the rest of the row and elides in the middle: variants differ at the end.
+        self._model_chip.setText(metrics.elidedText(
+            model, Qt.TextElideMode.ElideMiddle, max(12, budget - metrics.horizontalAdvance(conn))))
+
+    @staticmethod
+    def _composer_style(border):
+        return f"""
+            QFrame#Composer {{
+                background-color: {_SURFACE};
+                border: 1px solid {border};
+                border-radius: 12px;
+            }}
+        """
+
+    def _flash_composer(self, message):
+        """Red border + tooltip on the composer; the status line keeps reporting the running turn."""
+        self._composer.setStyleSheet(self._composer_style(_DANGER))
+        QToolTip.showText(
+            self._composer.mapToGlobal(QPoint(8, -fs(11) - 30)), message, self._composer, self._composer.rect(), 2500)
+        QTimer.singleShot(1200, self._unflash_composer)
+
+    def _unflash_composer(self):
+        try:
+            self._composer.setStyleSheet(self._composer_style(_BORDER))
+        except RuntimeError:  # dock closed meanwhile
+            pass
+
+    def _update_send_enabled(self):
+        self.send_btn.setEnabled(bool(self.input.toPlainText().strip()))
+
+    def _update_empty_state(self):
+        """Show the first-run hint while the transcript has no messages."""
+        problem = self._setup_problem
+        self._empty_hint_label.setText(problem or QCoreApplication.translate(
+            "ChatDock",
+            "Describe what you need in plain language, for example:\n"
+            "“Buffer the roads layer by 50 m and add the result to the map.”"
+        ))
+        self._empty_hint_btn.setVisible(bool(problem))
+        self._place_empty_hint()
+
+    def _place_empty_hint(self):
+        rect = self.scroll.rect()
+        self._empty_hint.setGeometry(rect)
+        # A hint that does not fit (short dock, large text) would be cut mid-sentence: drop it.
+        fits = self._empty_hint.heightForWidth(rect.width()) <= rect.height()
+        self._empty_hint.setVisible(fits and self.transcript_layout.count() <= 1)
+        self._empty_hint.raise_()
+
+    def _refresh_setup_state(self):
+        """Decide from the saved settings whether a send can work: an unconfigured dock must not say "Ready".
+
+        Never goes through ``_get_backend()``: building the CLI backend probes binaries with a
+        subprocess, and the plugin prewarms (network) every backend it builds. The key check is
+        ``AgentBackend.validate``, which only reads settings and environment variables; a throwaway
+        ApiBackend borrows it so the message is the one a send would show. CLI mode is assumed
+        usable here and checked on send.
+        """
+        try:
+            cfg = config_mod.Config()
+            if cfg.get("connection_mode") in (config_mod.MODE_CLI_TOOL, config_mod.MODE_SUBSCRIPTION):
+                problem = ""
+            else:
+                from ..backends.api_backend import ApiBackend
+                problem = str(display_backend_feedback(ApiBackend(cfg, None, None).validate()) or "")
+        except Exception:
+            problem = ""  # unreadable settings report themselves on send
+        self._setup_problem = problem
+        self._update_empty_state()
+        if self._worker is None and not self._status_spinning and not self._status_cancelled:
+            self._set_idle_status()
+
+    def _report_setup_problem(self, text, display):
+        """A missing key or backend is the plugin's error, never something the user said."""
+        self._setup_problem = str(display)
+        self._set_idle_status()
+        last = self._transcript_events[-1] if self._transcript_events else None
+        if last != {"type": "error", "text": str(text)}:  # pressing Enter again must not stack copies
+            self._add_error_message(text, display=display)
+        self._update_empty_state()
+
+    def _set_idle_status(self):
+        if self._setup_problem:
+            self._set_status(QCoreApplication.translate("ChatDock", "Not configured"), _WARN, icon="●")
+        else:
+            self._set_status(QCoreApplication.translate("ChatDock", "Ready"), _SUCCESS, icon="●")
 
     def _maybe_prewarm(self):
         """Fire prewarm in a daemon thread if the connection may have gone stale.
@@ -659,6 +912,18 @@ class ChatDock(QgsDockWidget):
             new_w = event.size().width()
             if self.transcript_widget.maximumWidth() != new_w or self.transcript_widget.minimumWidth() != new_w:
                 self.transcript_widget.setFixedWidth(new_w)
+            self._place_empty_hint()
+            return False
+        if obj is self._status_wrap and event.type() == QEvent.Type.Resize:
+            self._fit_status()
+            return False
+        if event.type() == QEvent.Type.Wheel and obj is getattr(self, "_ask_overlay", None):
+            # Let the user read the transcript behind a question.
+            point = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+            if not self._ask_card_frame.geometry().contains(self._ask_overlay.mapFromGlobal(point)):
+                bar = self.scroll.verticalScrollBar()
+                bar.setValue(bar.value() - (event.pixelDelta().y() or event.angleDelta().y()))
+                return True
             return False
         if (obj is self.input.viewport() and event.type() == QEvent.Type.Resize
                 and event.size().width() != event.oldSize().width()):
@@ -668,43 +933,35 @@ class ChatDock(QgsDockWidget):
             if event.key() == Qt.Key.Key_Escape:
                 if event.isAutoRepeat():
                     return True
-                return self._handle_input_escape()
+                return self._handle_escape()
             # macOS flags arrow keys with KeypadModifier, so ignore it when checking "no modifier".
             mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
             if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and mods == Qt.KeyboardModifier.NoModifier:
                 if self._handle_prompt_history_key(event.key()):
                     return True
-            if event.key() == Qt.Key.Key_V and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier):
-                # Intercept Ctrl+V so we can warn on very large pastes before
-                # the text is inserted into the input box.
-                from qgis.PyQt.QtWidgets import QApplication, QMessageBox
-                clip_text = QApplication.clipboard().text()
-                if len(clip_text) > _MAX_PASTE_CHARS:
-                    reply = QMessageBox.question(
-                        self,
-                        QCoreApplication.translate("ChatDock", "Large paste"),
-                        QCoreApplication.translate("ChatDock", "You are pasting {count} characters.\n\nThis may exceed the model's context window and could cause errors. Paste anyway?").format(count=QLocale().toString(len(clip_text))),
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    )
-                    if reply == QMessageBox.StandardButton.No:
-                        return True  # consume, don't paste
-                # fall through to let QTextEdit handle the paste normally
             if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 if self._newline_modifier(event.modifiers()):
                     self.input.insertPlainText("\n")
                     self._resize_input()
                     return True
                 if self._worker is not None:
-                    # A turn is in progress — flash a transient warning instead
-                    # of silently swallowing the keystroke. Keep the typed text
-                    # so the user doesn't lose what they wrote; the status will
-                    # be overwritten when the current turn finishes.
-                    self._set_status(QCoreApplication.translate("ChatDock", "Wait for the current turn to finish"), _DANGER)
+                    # A turn is in progress — say so on the composer instead of silently
+                    # swallowing the keystroke, and keep the typed text. The status line is
+                    # left alone: it is the only place that shows what the turn is doing.
+                    self._flash_composer(
+                        QCoreApplication.translate("ChatDock", "Wait for the current turn to finish"))
                     return True
                 self._on_send()
                 return True
         return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        # Esc reaches here from any child that does not use it (transcript, buttons), so
+        # "Stop (Esc)" works wherever the focus is inside the dock, not only in the input.
+        if event.key() == Qt.Key.Key_Escape and not event.isAutoRepeat() and self._handle_escape():
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _newline_modifier(self, modifiers):
         return bool(modifiers & (
@@ -732,13 +989,14 @@ class ChatDock(QgsDockWidget):
         if not self._prompt_history:
             return False
 
-        cursor = self.input.textCursor()
-        block_number = cursor.blockNumber()
-        last_block = max(0, self.input.document().blockCount() - 1)
-        if key == Qt.Key.Key_Up and block_number > 0:
+        # Recall only from the first/last *visual* line, so the arrows still move the caret
+        # inside a draft that wraps (or has several paragraphs).
+        step = QTextCursor.MoveOperation.Up if key == Qt.Key.Key_Up else QTextCursor.MoveOperation.Down
+        if QTextCursor(self.input.textCursor()).movePosition(step):
             return False
-        if key == Qt.Key.Key_Down and block_number < last_block:
-            return False
+        index = self._prompt_history_index
+        if index is not None and self.input.toPlainText() != self._prompt_history[index]:
+            self._prompt_history_index = None  # an edited recall is a new draft: keep it reachable with Down
 
         if key == Qt.Key.Key_Up:
             if self._prompt_history_index is None:
@@ -768,15 +1026,17 @@ class ChatDock(QgsDockWidget):
         self.input.moveCursor(QTextCursor.MoveOperation.End)
         self._resize_input()
 
-    def _handle_input_escape(self):
+    def _handle_escape(self):
+        """Esc anywhere in the dock. Returns True when the key was used.
+
+        An open question card owns the key (Esc cancels the question, not the run);
+        otherwise a single Esc stops the running turn through the Stop button's handler.
+        """
+        if self._ask_user_card is not None:
+            self._ask_user_card._on_cancel()
+            return True
         if self._worker is None:
-            self._last_escape_press_at = 0.0
             return False
-        # A single Esc stops the running worker directly — do not rely on the
-        # Stop button (it may be stuck disabled) and do not require a
-        # double-press, which made Esc feel broken. We call the same handler
-        # the Stop button uses, so stop logic stays in one place.
-        self._last_escape_press_at = 0.0
         self._on_stop()
         return True
 
@@ -790,12 +1050,14 @@ class ChatDock(QgsDockWidget):
             document.setDocumentMargin(0)
             document.setPlainText(self.input.placeholderText())
             document.setTextWidth(self.input.viewport().width())
+        # Cap at six whole lines of the current font, so the last visible line is never cut in half.
+        max_h = 6 * math.ceil(QFontMetricsF(self.input.font()).lineSpacing()) + 2
         input_h, frame_h, top = input_box_metrics(
             document.size().height(),
             self.input.fontMetrics().lineSpacing(),
-            min_h=self._input_min_h, max_h=self._input_max_h,
+            min_h=self._input_min_h, max_h=max_h,
             frame_min_h=self._input_frame_min_h,
-            frame_max_h=self._input_frame_max_h,
+            frame_max_h=max_h + 10,
         )
         self.input.setViewportMargins(0, top, 0, 0)
         self.input.setFixedHeight(input_h)
@@ -811,40 +1073,33 @@ class ChatDock(QgsDockWidget):
             self._programmatic_scroll = False
 
     def _scroll_to_bottom_after_layout(self):
-        """Scroll to bottom once the scroll range expands to include new content.
+        """Keep following the bottom while freshly added content is laid out.
 
-        Hooks rangeChanged so we scroll at the exact moment Qt has finished
-        laying out the new widget (not one tick too early). A 150 ms fallback
-        covers the case where content fits the viewport with no range change.
+        The scroll range grows in steps after a widget is added (text first, then tables and
+        footers), so for a short while every range change scrolls again (see
+        _on_scroll_range_changed); the timer covers content that fits without a range change.
+        A user who scrolled up is left where they are.
         """
-        vs = self.scroll.verticalScrollBar()
-        fired = [False]
+        self._follow_layout_until = time.monotonic() + 0.4
+        QTimer.singleShot(150, self._maybe_scroll_to_bottom)
 
-        def _go(*_):
-            if fired[0]:
-                return
-            fired[0] = True
-            try:
-                vs.rangeChanged.disconnect(_go)
-            except (RuntimeError, TypeError):
-                pass
-            self._scroll_to_bottom()
-
-        vs.rangeChanged.connect(_go)
-        QTimer.singleShot(150, _go)
+    def _on_scroll_range_changed(self, *_):
+        # Layout runs after the code that added or streamed content, so scrolling there lands one
+        # frame short. Following the range itself is what ends at the real bottom.
+        if self._worker is not None or time.monotonic() < self._follow_layout_until:
+            self._maybe_scroll_to_bottom()
 
     def _on_scroll_changed(self, value):
-        """Detect user-initiated scroll during streaming and lock auto-scroll.
-        Only lock when the user scrolls *up* by a meaningful amount, and
-        only while streaming. Outside streaming, never lock — the user
-        should be free to scroll wherever they want."""
-        if self._programmatic_scroll or not self._streaming:
+        """Remember whether the user has scrolled up; auto-scroll then leaves the view alone.
+
+        Tracked all the time, so the answer survives the end of a turn (the final render still
+        grows after DONE). One wheel notch is enough. Sending a message, or new content while
+        idle, scrolls to the bottom regardless and clears it.
+        """
+        if self._programmatic_scroll:
             return
         vs = self.scroll.verticalScrollBar()
-        if vs.maximum() > 0 and value < vs.maximum() - 60:
-            self._scroll_locked = True
-        else:
-            self._scroll_locked = False
+        self._scroll_locked = vs.maximum() > 0 and value < vs.maximum() - 24
 
     def _maybe_scroll_to_bottom(self):
         """Scroll to bottom only if the user has not manually scrolled up."""
@@ -855,6 +1110,12 @@ class ChatDock(QgsDockWidget):
         """Insert widget above the trailing stretch, then scroll to bottom
         once the layout has expanded the scroll range to include it."""
         self.transcript_layout.insertWidget(self.transcript_layout.count() - 1, widget)
+        self._empty_hint.hide()
+        if self._worker is None:
+            # Idle: this is the user's own message, an error or a restore, so always show it.
+            # During a turn the view only follows while the user is at the bottom.
+            self._scroll_locked = False
+            self._scroll_to_bottom()
         self._scroll_to_bottom_after_layout()
 
     def _record_transcript_event(self, event):
@@ -885,7 +1146,8 @@ class ChatDock(QgsDockWidget):
         has_tools = bool(event.get("tools"))
         has_files = bool(event.get("files"))
         has_visuals = bool(event.get("visuals"))
-        if has_text or has_thinking or has_tools or has_files or has_visuals:
+        has_outcome = bool(event.get("decision") or event.get("stopped"))
+        if has_text or has_thinking or has_tools or has_files or has_visuals or has_outcome:
             self._transcript_events.append(dict(event))
             self._save_current_session()
         self._current_turn_event = None
@@ -967,6 +1229,7 @@ class ChatDock(QgsDockWidget):
     def _add_compaction_notice(self):
         w = QLabel(QCoreApplication.translate("ChatDock", "Earlier messages were summarised to save context"))
         w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        w.setWordWrap(True)
         w.setFont(ui_font(11))
         w.setStyleSheet(
             f"color:{_TEXT_4}; font-size:{fs(11)}px; padding:4px 0; background:transparent;"
@@ -975,7 +1238,7 @@ class ChatDock(QgsDockWidget):
         self._record_transcript_event({"type": "compaction"})
 
     def _add_error_message(self, text, *, display=None):
-        msg = html.escape(str((text if display is None else display) or ""))
+        msg = str((text if display is None else display) or "")  # the bubble escapes its own text
         self._add_widget(MessageContainer(msg, is_user=False, is_error=True))
         self._record_transcript_event({"type": "error", "text": str(text or "")})
 
@@ -1017,8 +1280,7 @@ class ChatDock(QgsDockWidget):
                         self._wrap_with_bubble_margins(DownloadWidget(event.get("data") or {}))
                     )
                 elif etype == "error":
-                    self._add_widget(MessageContainer(html.escape(
-                        str(event.get("text", ""))), is_user=False, is_error=True))
+                    self._add_widget(MessageContainer(str(event.get("text", "")), is_user=False, is_error=True))
                 elif etype == "compaction":
                     self._add_compaction_notice()
         finally:
@@ -1043,7 +1305,10 @@ class ChatDock(QgsDockWidget):
         for tool in event.get("tools") or []:
             item = turn.add_tool(tool.get("name", "tool"), tool.get("input") or {})
             if "result" in tool:
-                item.set_result(str(tool.get("result", "")), bool(tool.get("is_error", False)))
+                item.set_result(
+                    str(tool.get("result", "")), bool(tool.get("is_error", False)),
+                    is_cancelled=bool(tool.get("cancelled", False)),  # key absent in older sessions
+                )
         for fdata in event.get("files") or []:
             turn.add_file(DownloadWidget(fdata or {}))
         text = event.get("text", "")
@@ -1056,6 +1321,11 @@ class ChatDock(QgsDockWidget):
             if widget is not None:
                 turn.add_visual(widget)
         turn.finalize()
+        decision = event.get("decision")  # absent in sessions saved by older versions
+        if isinstance(decision, dict):
+            self._show_turn_decision(turn, decision)
+        if event.get("stopped"):  # absent in sessions saved by older versions
+            turn.mark_stopped()
         if text:  # sessions saved before footers existed simply have no meta
             turn.set_footer(event.get("model") or "", event.get("elapsed") or "")
 
@@ -1080,7 +1350,9 @@ class ChatDock(QgsDockWidget):
             self._typing_widget.deleteLater()
             self._typing_widget = None
 
-    def _set_status(self, text: str, color: str = _TEXT_3, *, spinning: bool = False, icon: str = "", cancelled: bool = False):
+    def _set_status(
+        self, text: str, color: str = _TEXT_3, *, spinning: bool = False, icon: str = "", cancelled: bool = False
+    ):
         """Render top-left status with the same CLI spinner language as the turn."""
         if (text or "") != self._status_text:
             self._status_started_at = time.monotonic()
@@ -1113,16 +1385,51 @@ class ChatDock(QgsDockWidget):
             elif seconds >= 1:
                 status_text = f"{status_text} · {seconds}s"
         session_name = self._status_session_name or self._default_session_title
+        # The mark alone is too small to carry a warning, so the state text takes the colour too.
+        state_color = self._status_color if self._status_color in (_WARN, _DANGER) else _TEXT_3
+        mark_px = fs(15) if self._status_spinning else fs(12)
         try:
-            self.status.setText(
-                f"<span style='color:{self._status_color};font-size:{fs(12)}px;'>{html.escape(mark)}</span>"
-                f"&nbsp;&nbsp;<span style='color:{_TEXT}; font-size:{fs(13)}px; font-weight:600;'>"
-                f"{html.escape(session_name)}</span>"
-                f"<span style='color:{_TEXT_4}; font-size:{fs(12)}px;'>&nbsp;&nbsp;·&nbsp;&nbsp;</span>"
-                f"<span style='color:{_TEXT_3}; font-size:{fs(12)}px;'>{html.escape(status_text)}</span>"
+            self._status_mark.setText(
+                f"<span style='color:{self._status_color};font-size:{mark_px}px;'>{html.escape(mark)}</span>"
             )
+            self.status.setText(session_name)
+            self._status_state.setText(status_text)
+            self._status_state.set_color(state_color)
+            self._status_wrap.setToolTip("\n".join((
+                QCoreApplication.translate("ChatDock", "Active session: {name}").format(name=session_name),
+                self._status_text,
+            )))
+            self._fit_status()
         except RuntimeError:
             pass
+
+    def _fit_status(self):
+        """Share the status width: what the agent is doing wins over the session name.
+
+        Busy, warning and error states keep their natural width and the name elides into what
+        is left. When idle the dot already says "ready", so the name goes first instead.
+        """
+        row = self._status_wrap.layout()
+        margins = row.contentsMargins()
+        room = self._status_wrap.width() - margins.left() - margins.right() - self._status_mark.width() - row.spacing()
+        sep = self._status_sep.sizeHint().width() + 2 * row.spacing()
+        name_w, state_w = self.status.natural_width(), self._status_state.natural_width()
+        if self._status_spinning or self._status_color in (_WARN, _DANGER):
+            state_w = max(0, min(state_w, room))
+            name_w = min(name_w, room - state_w - sep)
+        else:
+            name_w = max(0, min(name_w, room))
+            if name_w < fs(28):
+                state_w = state_w if state_w <= room else 0  # no room for a name: at least say "Ready"
+            elif room - name_w - sep < state_w:
+                state_w = 0
+        show_name = name_w >= fs(28)  # less than that is only an ellipsis; the tooltip has the name
+        self.status.setVisible(show_name)
+        self._status_state.setVisible(state_w > 0)
+        self._status_sep.setVisible(show_name and state_w > 0)
+        if show_name:
+            self.status.setFixedWidth(name_w)
+        self._status_state.setFixedWidth(state_w)
 
     # ------------------------------------------------------------------ #
     def _emit_ask_user_threadsafe(self, question, options, allow_free_text, request):
@@ -1158,12 +1465,15 @@ class ChatDock(QgsDockWidget):
             # Translucent dark backdrop — dims the chat behind the
             # card. The card itself is a separate child widget we
             # center on top.
-            self._ask_overlay.setStyleSheet("background-color: rgba(0, 0, 0, 140);")
+            # Scoped: a selector-less rule would also paint the card's labels and the scrollbar.
+            self._ask_overlay.setObjectName("AskUserBackdrop")
+            self._ask_overlay.setStyleSheet("QWidget#AskUserBackdrop { background-color: rgba(0, 0, 0, 140); }")
             self._ask_overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             # Make sure the overlay never grabs focus away from the
             # card's buttons — the card's child buttons must be
             # clickable.
             self._ask_overlay.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._ask_overlay.installEventFilter(self)
 
             self._ask_card_frame = _QW(self._ask_overlay)
             # Transparent positioning frame. AskUserCard owns the actual
@@ -1189,7 +1499,14 @@ class ChatDock(QgsDockWidget):
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            scroll.setStyleSheet("background: transparent; border: none;")
+            scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+            # On the bar itself: set on the scroll area, these rules did not reach it (it stayed
+            # a 19 px native bar until some ancestor's sheet was set again).
+            scroll.verticalScrollBar().setStyleSheet(f"""
+                QScrollBar:vertical {{ background: transparent; width: 6px; margin: 4px 2px 4px 0; }}
+                QScrollBar::handle:vertical {{ background: {_TEXT_4}; border-radius: 3px; min-height: 30px; }}
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            """)
             scroll.viewport().setStyleSheet("background: transparent;")
             card_layout.addWidget(scroll)
             self._ask_scroll = scroll
@@ -1212,43 +1529,77 @@ class ChatDock(QgsDockWidget):
         self._position_ask_card()
         self._ask_overlay.show()
         self._ask_overlay.raise_()
-        # Hand keyboard focus to the first option button so the user
-        # can press Enter to confirm.
-        try:
-            first_option = card.findChild(QFrame, "AskUserOptionRow")
-            if first_option is not None:
-                first_option.setFocus(Qt.FocusReason.OtherFocusReason)
-        except Exception:  # nosec B110
-            pass
+        # No answer is pre-selected: Tab / arrow keys move to the options, Esc cancels.
+        card.focus_default()
         self._ask_user_card = card
+        self._ask_user_request = request
+        self._ask_user_question = str(question or "")
         self._set_status(QCoreApplication.translate("ChatDock", "Awaiting input"), _WARN, spinning=True)
 
     def _resolve_ask_user(self, payload, *, request=None):
         """User picked an option or typed a reply; close the card and unblock."""
+        if request is not None and not self._toolkit.is_pending_ask_user(request):
+            # Timed out or stopped while the card was still up: the click answers nothing.
+            self._dismiss_ask_user_card()
+            return
         self._ask_user_payload = payload
         label = payload.get("choice")
         if self._ask_user_card is not None:
             label = self._ask_user_card.display_choice(label)
+        # What the answer was about. Permission prompts list their targets on further lines.
+        about = self._ask_user_question.strip().split("\n", 1)[0].strip()
         self._dismiss_ask_user_card()
-        text = payload.get("free_text")
         cancelled = bool(payload.get("cancelled", False))
-        chosen_text = label or text
+        chosen_text = label or payload.get("free_text")
         if chosen_text:
-            try:
-                self._get_or_create_agent_turn().set_user_decision(chosen_text)
-            except Exception:  # nosec B110
-                pass
+            if about:
+                chosen_text = f"{chosen_text} — {about if len(about) <= 160 else about[:159] + '…'}"
+            self._record_user_decision({"text": str(chosen_text)})
         elif cancelled:
-            try:
-                self._get_or_create_agent_turn().set_user_decision(cancelled=True)
-            except Exception:  # nosec B110
-                pass
-        if cancelled:
-            self._set_status(QCoreApplication.translate("ChatDock", "Cancelled"), _DANGER, icon="!", cancelled=True)
+            self._record_user_decision({"cancelled": True})
+        if self._worker is not None:
+            # The turn goes on after an answer or a refusal; "Ready"/"Cancelled" would be wrong.
+            self._set_status(QCoreApplication.translate("ChatDock", "Thinking"), _TEXT_3, spinning=True)
+        elif cancelled:
+            self._set_status(QCoreApplication.translate("ChatDock", "Cancelled"), _WARN, icon="—", cancelled=True)
         else:
-            self._set_status(QCoreApplication.translate("ChatDock", "Ready"), _SUCCESS, icon="●")
+            self._set_idle_status()
         if request is not None:
             self._toolkit._resolve_ask_user(payload, request=request)
+
+    def _on_ask_user_expired(self, request):
+        """A toolkit prompt timed out unanswered: take the card down and say that nothing was allowed."""
+        if self._ask_user_card is None or request is not self._ask_user_request:
+            return
+        self._dismiss_ask_user_card()
+        self._record_user_decision({"expired": True})
+        if self._worker is not None:
+            self._set_status(QCoreApplication.translate("ChatDock", "Thinking"), _TEXT_3, spinning=True)
+        else:
+            self._set_status(QCoreApplication.translate("ChatDock", "Question expired"), _WARN, icon="!")
+
+    def _record_user_decision(self, decision):
+        """Show the outcome of a question on the live turn and keep it with the saved turn."""
+        try:
+            self._show_turn_decision(self._get_or_create_agent_turn(), decision)
+        except Exception:  # nosec B110
+            pass
+        turn_event = self._ensure_current_turn_event()
+        if turn_event is not None:
+            turn_event["decision"] = dict(decision)
+            if self._worker is None:
+                # Asked outside a chat turn (external MCP client): no DONE will come to save it.
+                self._finalize_current_turn_event()
+
+    @staticmethod
+    def _show_turn_decision(turn, decision):
+        if decision.get("expired"):
+            turn._show_user_decision(
+                QCoreApplication.translate("ChatDock", "Question expired — nothing was allowed"))
+        elif decision.get("cancelled"):
+            turn.set_user_decision(cancelled=True)
+        elif decision.get("text"):
+            turn.set_user_decision(str(decision["text"]))
 
     def _dismiss_ask_user_card(self):
         # Tear down the overlay + card so the chat becomes interactive
@@ -1256,15 +1607,22 @@ class ChatDock(QgsDockWidget):
         # and clear the inner card so the next question rebuilds clean.
         # Detach the card from the scroll area first so the next ask starts
         # fresh, but keep the reusable scroll area in the layout.
+        focus = QApplication.focusWidget()
+        # Only take focus back if it was ours: an expiry must not pull it out of another panel.
+        return_focus = self._ask_user_card is not None and (focus is None or self.isAncestorOf(focus))
         if hasattr(self, "_ask_scroll") and self._ask_scroll is not None:
             old = self._ask_scroll.takeWidget()
             if old is not None:
                 old.deleteLater()
-        if self._ask_user_card is not None:
-            self._ask_user_card = None
+        self._ask_user_card = None
+        self._ask_user_request = None
+        self._ask_user_question = ""
         self._ask_card = None
         if hasattr(self, "_ask_overlay") and self._ask_overlay is not None:
             self._ask_overlay.hide()
+        if return_focus:
+            # Otherwise focus lands on "Settings" and the next Space opens it.
+            self.input.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _overlay_rect(self):
         """Return the rect for the ask_user overlay.
@@ -1296,31 +1654,37 @@ class ChatDock(QgsDockWidget):
         available_w = max(280, ov.width() - 32)
         card_w = min(560, available_w)
         self._ask_card_frame.setFixedWidth(card_w)
-        # Content height at this width; the scroll area shows a viewport of
-        # this height (capped to the overlay) and scrolls any overflow.
+        # Content height at this width. fit_height caps the question (it scrolls on its own) so
+        # the options stay visible; only when even that does not fit does the outer area scroll.
         card = getattr(self, "_ask_card", None)
+        available_h = max(240, ov.height() - 32)
         if card is not None:
-            content_h = card.heightForWidth(card_w)
-            if content_h <= 0:
-                content_h = card.sizeHint().height()
+            content_h = card.fit_height(card_w, available_h)
         else:
             content_h = self._ask_card_frame.sizeHint().height()
-        available_h = max(240, ov.height() - 32)
+        # A QScrollArea that once showed its bar measures the card at the narrower width and
+        # keeps the bar for good, so only allow the bar when it is really needed.
+        self._ask_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff if content_h <= available_h
+            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
         card_h = min(max(content_h, 240), available_h)
-        cx = ov.x() + (ov.width() - card_w) // 2
-        cy = ov.y() + (ov.height() - card_h) // 2
+        # Overlay-local coordinates (the frame is its child). Anchored to the bottom, so as much
+        # of the transcript as possible stays readable above the card.
+        cx = (ov.width() - card_w) // 2
+        cy = max(0, ov.height() - card_h - 16)
         self._ask_card_frame.setGeometry(cx, cy, card_w, card_h)
 
     def resizeEvent(self, event):
         if hasattr(self, "_top_bar_layout"):
-            controls_width = self._settings_btn.sizeHint().width() + self._session_btn.sizeHint().width()
-            stacked = self.width() < controls_width + fs(115) + 34
+            controls_width = sum(
+                max(btn.sizeHint().width(), btn.minimumWidth()) for btn in (self._settings_btn, self._session_btn))
+            # Stack once the buttons no longer fit on one row, or leave the status too little
+            # room to say what the agent is doing (large text, long translations).
+            stacked = self.width() < controls_width + 34 + fs(60)
             direction = QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight
             self._top_bar_layout.setDirection(direction)
-            self._top_bar_controls.setDirection(
-                QBoxLayout.Direction.TopToBottom
-                if self.width() < controls_width + 34 else QBoxLayout.Direction.LeftToRight
-            )
+            self._top_bar_controls.setDirection(direction)
         if hasattr(self, "_composer_labels"):
             self._fit_composer_labels()
         # Keep the ask_user overlay sized to the dock if it's visible.
@@ -1354,10 +1718,22 @@ class ChatDock(QgsDockWidget):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(0)
 
-        card, card_layout = self._session_dialog_card(QCoreApplication.translate("ChatDock", "Choose a chat session"), QCoreApplication.translate("ChatDock", "Continue or start fresh"))
+        card, card_layout = self._session_dialog_card(
+            QCoreApplication.translate("ChatDock", "Choose a chat session"),
+            QCoreApplication.translate("ChatDock", "Continue or start fresh"),
+        )
         layout.addWidget(card)
 
-        previous = QPushButton(QCoreApplication.translate("ChatDock", "Continue previous"))
+        active = self._session_store.active_session()
+        name = active.get("name") or self._default_session_title
+        if len(name) > 40:
+            name = name[:39] + "…"
+        when = format_relative_time(active.get("updated_at"))
+        if when:
+            label = QCoreApplication.translate("ChatDock", "Continue “{name}” ({when})").format(name=name, when=when)
+        else:
+            label = QCoreApplication.translate("ChatDock", "Continue “{name}”").format(name=name)
+        previous = QPushButton(label)
         sessions = QPushButton(QCoreApplication.translate("ChatDock", "Session list"))
         new_session = QPushButton(QCoreApplication.translate("ChatDock", "New session"))
         for button, role in ((previous, "wide"), (sessions, "secondary"), (new_session, "secondary")):
@@ -1416,7 +1792,7 @@ class ChatDock(QgsDockWidget):
             layout.addWidget(desc)
         return card, layout
 
-    def _build_session_name_dialog(self, title, current=""):
+    def _build_session_name_dialog(self, title, current="", warning="", confirm_label=""):
         dialog = QDialog(self)
         dialog.setObjectName("SessionNameDialog")
         dialog.setWindowTitle(title)
@@ -1428,7 +1804,9 @@ class ChatDock(QgsDockWidget):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(0)
 
-        card, card_layout = self._session_dialog_card(title, QCoreApplication.translate("ChatDock", "Name this chat session"))
+        card, card_layout = self._session_dialog_card(
+            title, QCoreApplication.translate("ChatDock", "Name this chat session")
+        )
         layout.addWidget(card)
 
         field = QLineEdit(current or "")
@@ -1440,7 +1818,7 @@ class ChatDock(QgsDockWidget):
             QLineEdit {{
                 background-color: {_SURFACE_2};
                 color: {_TEXT};
-                border: 1px solid {_BORDER_SOFT};
+                border: 1px solid {_TEXT_4};
                 border-radius: 6px;
                 padding: 6px 10px;
                 font-size: {fs(13)}px;
@@ -1451,6 +1829,14 @@ class ChatDock(QgsDockWidget):
             }}
         """)
         card_layout.addWidget(field)
+        if warning:
+            note = QLabel(warning)
+            note.setObjectName("SessionNameWarning")
+            note.setTextFormat(Qt.TextFormat.PlainText)
+            note.setWordWrap(True)
+            note.setFont(ui_font(12))
+            note.setStyleSheet(f"color:{_DANGER}; font-size:{fs(12)}px;")
+            card_layout.addWidget(note)
 
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
@@ -1458,14 +1844,14 @@ class ChatDock(QgsDockWidget):
         actions.addStretch(1)
         cancel = QPushButton(QCoreApplication.translate("ChatDock", "Cancel"))
         cancel.setCursor(Qt.CursorShape.PointingHandCursor)
-        cancel.setFixedHeight(32)
+        cancel.setMinimumHeight(32)
         cancel.setMinimumWidth(72)
         cancel.setStyleSheet(self._session_dialog_button_style("secondary"))
-        confirm = QPushButton(QCoreApplication.translate("ChatDock", "Save"))
+        confirm = QPushButton(confirm_label or QCoreApplication.translate("ChatDock", "Save"))
         confirm.setCursor(Qt.CursorShape.PointingHandCursor)
-        confirm.setFixedHeight(32)
+        confirm.setMinimumHeight(32)
         confirm.setMinimumWidth(72)
-        confirm.setStyleSheet(self._session_dialog_button_style("wide"))
+        confirm.setStyleSheet(self._session_dialog_button_style("danger" if warning else "wide"))
         cancel.clicked.connect(dialog.reject)
         confirm.clicked.connect(dialog.accept)
         field.returnPressed.connect(dialog.accept)
@@ -1491,7 +1877,7 @@ class ChatDock(QgsDockWidget):
 
         card, card_layout = self._session_dialog_card(
             QCoreApplication.translate("ChatDock", "Delete session"),
-            QCoreApplication.translate("ChatDock", "This removes the saved transcript and backend continuation for this chat."),
+            QCoreApplication.translate("ChatDock", "This permanently removes this chat and its history."),
         )
         layout.addWidget(card)
 
@@ -1501,11 +1887,11 @@ class ChatDock(QgsDockWidget):
         row_layout = QVBoxLayout(row)
         row_layout.setContentsMargins(12, 9, 12, 9)
         row_layout.setSpacing(3)
-        title = QLabel(name)
-        title.setTextFormat(Qt.TextFormat.PlainText)
-        title.setWordWrap(True)
-        title.setFont(ui_font(13, QFont.Weight.DemiBold))
-        title.setStyleSheet(f"color:{_TEXT}; font-size:{fs(13)}px;")
+        # One elided line (full name in the tooltip): a wrapped long name was cut off by the row.
+        title = _ElidedLabel(_TEXT, ui_font(13, QFont.Weight.DemiBold))
+        title.setText(name)
+        title.setToolTip(name)
+        title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         meta = QLabel(QCoreApplication.translate("ChatDock", "Deletion cannot be undone"))
         meta.setFont(ui_font(12))
         meta.setStyleSheet(f"color:{_DANGER}; font-size:{fs(12)}px;")
@@ -1519,12 +1905,12 @@ class ChatDock(QgsDockWidget):
         actions.addStretch(1)
         cancel = QPushButton(QCoreApplication.translate("ChatDock", "Cancel"))
         cancel.setCursor(Qt.CursorShape.PointingHandCursor)
-        cancel.setFixedHeight(32)
+        cancel.setMinimumHeight(32)
         cancel.setMinimumWidth(72)
         cancel.setStyleSheet(self._session_dialog_button_style("secondary"))
         delete = QPushButton(QCoreApplication.translate("ChatDock", "Delete"))
         delete.setCursor(Qt.CursorShape.PointingHandCursor)
-        delete.setFixedHeight(32)
+        delete.setMinimumHeight(32)
         delete.setMinimumWidth(72)
         delete.setStyleSheet(self._session_dialog_button_style("danger"))
         cancel.clicked.connect(dialog.reject)
@@ -1571,6 +1957,8 @@ class ChatDock(QgsDockWidget):
             QPushButton:hover {{
                 background: {hover};
             }}
+            QPushButton:focus {{ border-color: {_BLUE}; }}
+            QPushButton:disabled {{ background: {_BORDER}; color: {_TEXT_3}; border-color: {_BORDER}; }}
         """
 
     def _session_row_style(self, active=False):
@@ -1584,8 +1972,8 @@ class ChatDock(QgsDockWidget):
             }}
         """
 
-    def _prompt_session_name(self, title, current=""):
-        dialog, field = self._build_session_name_dialog(title, current)
+    def _prompt_session_name(self, title, current="", warning="", confirm_label=""):
+        dialog, field = self._build_session_name_dialog(title, current, warning, confirm_label)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
         text = field.text()
@@ -1596,24 +1984,36 @@ class ChatDock(QgsDockWidget):
         name = (session or {}).get("name") or self._default_session_title
         self._status_session_name = name
         if hasattr(self, "status"):
-            self.status.setToolTip(QCoreApplication.translate("ChatDock", "Active session: {name}").format(name=name))
             self._render_status()
 
     def _new_session_from_menu(self):
-        name = self._prompt_session_name(QCoreApplication.translate("ChatDock", "New session"), "")
+        if not self._confirm_leave_running_task():  # before anything is created or evicted
+            return
+        warning = confirm_label = ""
+        evict = getattr(self._session_store, "session_to_evict", lambda: None)()
+        if evict is not None:
+            # The store keeps a fixed number of sessions and would drop this one silently.
+            warning = QCoreApplication.translate(
+                "ChatDock", "Only 20 sessions are kept. Creating this one deletes the oldest: “{name}”."
+            ).format(name=evict.get("name") or self._default_session_title)
+            confirm_label = QCoreApplication.translate("ChatDock", "Create and delete")
+        name = self._prompt_session_name(
+            QCoreApplication.translate("ChatDock", "New session"), "", warning, confirm_label)
         if name is None:
             return
         self._save_current_session(immediate=True)
         session = self._session_store.create_session(name)
         if self._toolkit is not None:
             self._toolkit.reset_agent_state()
-        self._switch_to_session(session["id"], save_current=False)
+        self._switch_to_session(session["id"], save_current=False, confirm=False)
 
     def _rename_session(self, session_id):
         session = self._session_store.get_session(session_id)
         if session is None:
             return
-        name = self._prompt_session_name(QCoreApplication.translate("ChatDock", "Rename session"), session.get("name", ""))
+        name = self._prompt_session_name(
+            QCoreApplication.translate("ChatDock", "Rename session"), session.get("name", "")
+        )
         if name is None:
             return
         self._session_store.rename_session(session_id, name)
@@ -1659,12 +2059,7 @@ class ChatDock(QgsDockWidget):
         # spurious turn, and the old turn bubble keeps a streaming cursor.
         self._finish_streaming()
         if self._current_agent_turn is not None:
-            try:
-                self._current_agent_turn.mark_stopped()
-            except Exception:  # nosec B110
-                pass
-            self._finalize_current_turn_event()
-            self._current_agent_turn = None
+            self._mark_current_turn_stopped()
         self._stream_render_timer.stop()
         self._pending_stream_render = False
         self._current_feedback = None
@@ -1685,8 +2080,22 @@ class ChatDock(QgsDockWidget):
                 pass
         if self._toolkit is not None:
             self._toolkit.cancel_pending_ask_user()
+        self._dismiss_ask_user_card()
         self._reset_run_ui()
         return True
+
+    def _mark_current_turn_stopped(self):
+        """Label the live turn "— Stopped —", keep Copy/Save for its partial answer, and save both."""
+        try:
+            self._current_agent_turn.mark_stopped()
+        except Exception:  # nosec B110
+            pass
+        self._add_turn_footer()  # hides itself when the turn has no text
+        turn_event = self._ensure_current_turn_event()
+        if turn_event is not None:
+            turn_event["stopped"] = True
+        self._finalize_current_turn_event()
+        self._current_agent_turn = None
 
     def _save_current_session(self, immediate=False):
         if not self._active_session_id:
@@ -1744,7 +2153,59 @@ class ChatDock(QgsDockWidget):
         self._restore_transcript(self._transcript_events)
         self._update_session_name_label()
 
-    def _switch_to_session(self, session_id, save_current=True):
+    def _build_leave_task_dialog(self):
+        """Same dark dialog as "Delete session"; the default button keeps the task running."""
+        dialog = QDialog(self)
+        dialog.setObjectName("SessionSwitchDialog")
+        dialog.setWindowTitle(QCoreApplication.translate("ChatDock", "Task still running"))
+        dialog.setModal(True)
+        dialog.setMinimumWidth(420)
+        dialog.setStyleSheet(self._session_dialog_style())
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(0)
+        card, card_layout = self._session_dialog_card(
+            QCoreApplication.translate("ChatDock", "Task still running"),
+            QCoreApplication.translate(
+                "ChatDock", "Leaving this session stops the task. What it has done so far is kept."),
+        )
+        layout.addWidget(card)
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(8)
+        actions.addStretch(1)
+        stay = QPushButton(QCoreApplication.translate("ChatDock", "Keep running"))
+        leave = QPushButton(QCoreApplication.translate("ChatDock", "Stop and switch"))
+        for button, role in ((stay, "wide"), (leave, "danger")):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setMinimumHeight(32)
+            button.setMinimumWidth(72)
+            button.setStyleSheet(self._session_dialog_button_style(role))
+            actions.addWidget(button)
+        leave.setAutoDefault(False)
+        stay.setDefault(True)
+        stay.setFocus(Qt.FocusReason.OtherFocusReason)
+        stay.clicked.connect(dialog.reject)
+        leave.clicked.connect(dialog.accept)
+        card_layout.addLayout(actions)
+        return dialog
+
+    def _confirm_leave_running_task(self):
+        """True when no task is running or the user chose to stop it."""
+        if self._worker is None:
+            return True
+        dialog = self._build_leave_task_dialog()
+        try:
+            return dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            dialog.deleteLater()
+
+    def _switch_to_session(self, session_id, save_current=True, confirm=True):
+        if session_id == self._active_session_id:
+            # Already here (popup row, "Continue …" at startup): nothing to stop, deny or reload.
+            return True
+        if confirm and not self._confirm_leave_running_task():
+            return False
         if save_current and session_id != self._active_session_id:
             self._save_current_session(immediate=True)
         self._stop_active_worker()
@@ -1763,9 +2224,10 @@ class ChatDock(QgsDockWidget):
         self._import_backend_state(session.get("backend_state") or {})
         self._restore_transcript(self._transcript_events)
         self._update_session_name_label()
-        self._set_status(QCoreApplication.translate("ChatDock", "Ready"), _SUCCESS, icon="●")
+        self._set_idle_status()
         if self._toolkit is not None:
             self._toolkit.reset_agent_state()
+        self.input.setFocus(Qt.FocusReason.OtherFocusReason)
         return True
 
     def _clear_transcript_widgets(self):
@@ -1782,6 +2244,7 @@ class ChatDock(QgsDockWidget):
                 self.transcript_widget.show()
         finally:
             self.transcript_widget.setUpdatesEnabled(True)
+        self._update_empty_state()
 
     def _clear_live_ui(self):
         worker_was_active = self._worker is not None
@@ -1792,7 +2255,7 @@ class ChatDock(QgsDockWidget):
             self._toolkit.cancel_pending_ask_user()
         self._dismiss_ask_user_card()
         self._clear_transcript_widgets()
-        self._set_status(QCoreApplication.translate("ChatDock", "Ready"), _SUCCESS, icon="●")
+        self._set_idle_status()
         self._typing_widget = None
         self._current_agent_turn = None
         self._current_tool_row = None
@@ -1825,15 +2288,16 @@ class ChatDock(QgsDockWidget):
         trace_started_at = time.monotonic()
         backend = self._get_backend()
         if backend is None:
-            self._add_user_message(
+            self._report_setup_problem(
                 "No backend configured. Open Settings.",
-                display=QCoreApplication.translate("ChatDock", "No backend configured. Open Settings."),
+                QCoreApplication.translate("ChatDock", "No backend configured. Open Settings."),
             )
             return
         err = backend.validate()
         if err:
-            self._add_user_message(err, display=display_backend_feedback(err))
+            self._report_setup_problem(err, display_backend_feedback(err))
             return
+        self._setup_problem = ""
 
         self._ttft_trace_id = trace_id
         self._ttft_started_at = trace_started_at
@@ -1880,7 +2344,7 @@ class ChatDock(QgsDockWidget):
         self.stop_btn.setEnabled(True)
         self.stop_btn.setVisible(True)
         self._set_status(QCoreApplication.translate("ChatDock", "Thinking"), _TEXT_3, spinning=True)
-        self._set_tool_progress(QCoreApplication.translate("ChatDock", "Thinking..."))
+        self._set_tool_progress(QCoreApplication.translate("ChatDock", "Thinking…"))
 
         # Bump the generation counter so any in-flight background pre-compaction
         # detects that a new send has started and discards its stale result.
@@ -1920,12 +2384,7 @@ class ChatDock(QgsDockWidget):
             # the user keeps any text that was already streamed.
             self._finish_streaming()
             if self._current_agent_turn is not None:
-                try:
-                    self._current_agent_turn.mark_stopped()
-                except Exception:  # nosec B110
-                    pass
-                self._finalize_current_turn_event()
-                self._current_agent_turn = None
+                self._mark_current_turn_stopped()
             self._current_tool_row = None
             self._pending_tool = None
             self._current_feedback = None
@@ -1947,8 +2406,9 @@ class ChatDock(QgsDockWidget):
                     pass
             if self._toolkit is not None:
                 self._toolkit.cancel_pending_ask_user()
+            self._dismiss_ask_user_card()  # a stopped turn must not leave an answerable card up
             self.stop_btn.setEnabled(False)
-            self._set_status(QCoreApplication.translate("ChatDock", "Stopping"), _DANGER, spinning=True)
+            self._set_status(QCoreApplication.translate("ChatDock", "Stopping"), _WARN, spinning=True)
 
     # ------------------------------------------------------------------ #
     def _on_event(self, ev, worker=None):
@@ -2039,7 +2499,7 @@ class ChatDock(QgsDockWidget):
                     "name": tool_name,
                     "input": tool_input,
                 })
-            detail = tool_name
+            detail = humanize_tool_name(tool_name)  # same label as the tool row
             if tool_name == "run_processing":
                 alg_id = (tool_input or {}).get("alg_id")
                 if alg_id:
@@ -2051,8 +2511,11 @@ class ChatDock(QgsDockWidget):
                     first_line = code.strip().split("\n")[0]
                     if first_line:
                         detail = first_line[:60]
-            self._set_tool_progress(QCoreApplication.translate("ChatDock", "Processing `{detail}`...\n").format(detail=detail))
-            self._set_status(QCoreApplication.translate("ChatDock", "Running {detail}").format(detail=detail), _TEXT_3, spinning=True)
+            self._set_tool_progress(
+                QCoreApplication.translate("ChatDock", "Processing `{detail}`…\n").format(detail=detail))
+            self._set_status(
+                QCoreApplication.translate("ChatDock", "Running {detail}").format(detail=detail), _TEXT_3, spinning=True
+            )
             self._maybe_scroll_to_bottom()
             # Main-thread tools (e.g. run_pyqgis) block the UI for their
             # whole duration, and the blocking call is already queued on
@@ -2095,7 +2558,7 @@ class ChatDock(QgsDockWidget):
                     self._current_agent_turn.clear_streaming_text()
                 self._tool_progress_text = ""
                 self._showing_tool_progress = False
-                self._set_status(QCoreApplication.translate("ChatDock", "Cancelled"), _DANGER, icon="!", cancelled=True)
+                self._set_status(QCoreApplication.translate("ChatDock", "Stopped"), _WARN, icon="—", cancelled=True)
             else:
                 elapsed = ""
                 if tool_name == "run_pyqgis" and not is_err:
@@ -2109,9 +2572,13 @@ class ChatDock(QgsDockWidget):
                     except (ValueError, TypeError):
                         pass
                 if is_err:
-                    self._set_tool_progress(QCoreApplication.translate("ChatDock", "`{tool}` failed — waiting for the model to adjust").format(tool=tool_name))
+                    self._set_tool_progress(QCoreApplication.translate(
+                        "ChatDock", "`{tool}` failed — waiting for the model to adjust"
+                    ).format(tool=humanize_tool_name(tool_name)))
                 else:
-                    self._set_tool_progress(QCoreApplication.translate("ChatDock", "Finished `{tool}`{elapsed} — waiting for the model's next step").format(tool=tool_name, elapsed=elapsed))
+                    self._set_tool_progress(QCoreApplication.translate(
+                        "ChatDock", "Finished `{tool}`{elapsed} — waiting for the model's next step"
+                    ).format(tool=humanize_tool_name(tool_name), elapsed=elapsed))
                 self._set_status(QCoreApplication.translate("ChatDock", "Thinking"), _TEXT_3, spinning=True)
             self._maybe_scroll_to_bottom()
 
@@ -2161,6 +2628,17 @@ class ChatDock(QgsDockWidget):
             self._flush_stream_render()
             self._hide_typing()
             self._finish_streaming()
+            turn = self._current_agent_turn
+            if turn is not None and not turn.has_content():
+                # Nothing but the "Thinking…" line was ever shown: drop the empty widget, it only
+                # leaves a blank gap above the error bubble.
+                self._remove_current_agent_turn()
+            else:
+                # Close the turn here, or its tool calls are saved into the next turn.
+                self._finalize_current_turn_event()
+                self._current_agent_turn = None
+            self._current_tool_row = None
+            self._pending_tool = None
             error = ev.data.get("error", "")
             short_error = str(error)
             display_error = str(display_backend_feedback(error))
@@ -2180,8 +2658,11 @@ class ChatDock(QgsDockWidget):
         elif ev.type == EventType.DONE:
             self._flush_stream_render()
             self._hide_typing()
-            self._finish_streaming()
-            self._add_turn_footer()
+            if self._current_agent_turn is not None or self._current_text:
+                # Not after an ERROR that already closed the turn: _finish_streaming would
+                # add an empty turn widget under the error bubble.
+                self._finish_streaming()
+                self._add_turn_footer()
             self._finalize_current_turn_event()
             self._save_current_session()
             self._streaming = False
@@ -2192,8 +2673,9 @@ class ChatDock(QgsDockWidget):
             self._showing_tool_progress = False
             self._current_agent_turn = None
             if not self._status_cancelled:
-                self._set_status(QCoreApplication.translate("ChatDock", "Ready"), _SUCCESS, icon="●")
-            self._scroll_to_bottom()
+                self._set_idle_status()
+            # The final render still grows (tables, footer); never pull back a user who scrolled up.
+            self._scroll_to_bottom_after_layout()
             self._pending_tool = None
 
     def _display_answer(self):
@@ -2252,6 +2734,7 @@ class ChatDock(QgsDockWidget):
         if container is not None:
             self.transcript_layout.removeWidget(container)
             container.deleteLater()
+            self._update_empty_state()
         self._current_agent_turn = None
         self._current_turn_event = None
 
@@ -2331,7 +2814,7 @@ class ChatDock(QgsDockWidget):
             )
         self._last_stream_render_at = now if now is not None else time.monotonic()
         if should_scroll:
-            self._scroll_to_bottom()
+            self._maybe_scroll_to_bottom()
 
     def _append_thinking_text(self, text: str):
         """Append progress/reasoning text into the turn's thinking block."""
@@ -2370,11 +2853,11 @@ class ChatDock(QgsDockWidget):
         the UI rather than leaving the Stop button disabled forever.
         """
         try:
-            self.send_btn.setEnabled(True)
+            self._update_send_enabled()
             self.send_btn.setVisible(True)
             self.stop_btn.setEnabled(False)
             self.stop_btn.setVisible(False)
-            self._set_status(QCoreApplication.translate("ChatDock", "Ready"), _SUCCESS, icon="●")
+            self._set_idle_status()
         except RuntimeError:
             pass
         self._stop_requested = False
@@ -2399,13 +2882,18 @@ class ChatDock(QgsDockWidget):
         self._stream_render_timer.stop()
         self._pending_stream_render = False
         self._reset_run_ui()
-        self._scroll_locked = False
+        # _scroll_locked is left as it is: the last render may still be growing, and a user who
+        # scrolled up must not be pulled back. The next send clears it.
         self._thinking_started = False
         # Clear the worker reference here (not only in
         # _on_worker_thread_finished) so the UI recovers even if the
         # QThread.finished signal is delayed or lost in PyQt6.
         if worker is not None and worker is self._worker:
             self._worker = None
+        if self._ui_rebuild_pending:
+            # shortcut: only a turn that ends here applies a deferred text-size change; one that
+            # is abandoned (hung worker, session switch) waits for the next finished turn.
+            QTimer.singleShot(0, self.rebuild_ui)
 
     def _maybe_precompact(self):
         """Start a background pre-compaction pass after a turn fully finishes.
@@ -2487,8 +2975,11 @@ class ChatDock(QgsDockWidget):
         # handles this, but if send() raised BaseException — or the
         # finished_history signal was lost in PyQt6 — _on_finished never runs.
         # The QThread.finished signal always fires, so this is the guaranteed
-        # recovery path.  Calling _reset_run_ui() twice is harmless.
-        self._reset_run_ui()
+        # recovery path.  Calling _reset_run_ui() twice is harmless — but not when a
+        # newer turn is already running (old worker detached by a session switch, new
+        # prompt sent before its thread ended): that would hide Stop on a live turn.
+        if self._worker is None:
+            self._reset_run_ui()
         # Fire background pre-compaction now that the turn is fully done and
         # the worker reference has been cleared.  This runs after
         # _on_finished() has already persisted the new history, so the session

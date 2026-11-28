@@ -8,8 +8,8 @@ surfaces in the project's dark-minimal palette.
 import html
 import re
 
-from qgis.PyQt.QtCore import QCoreApplication, Qt, QPropertyAnimation, QEasingCurve
-from qgis.PyQt.QtGui import QFont
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QSize, Qt, QPropertyAnimation, QEasingCurve
+from qgis.PyQt.QtGui import QFont, QKeySequence
 from qgis.PyQt.QtWidgets import (
     QApplication,
     QFrame,
@@ -26,6 +26,8 @@ from .downloadable import HoverDownloadButton, save_text, _safe_name
 from .formatting import TABLE_RE, md_table_rows
 from .theme import (
     fs,
+    menu_qss,
+    mono_font,
     MONO_STACK,
     sans_family,
     DOCK_SURFACE as _SURFACE,
@@ -36,6 +38,7 @@ from .theme import (
     DOCK_TEXT_2 as _TEXT_2,
     DOCK_TEXT_3 as _TEXT_3,
     DOCK_DANGER as _DANGER,
+    DOCK_BLUE as _BLUE,
 )
 
 # ── One Dark palette (carbon.sh default theme) ─────────────────────────
@@ -45,7 +48,7 @@ _SYN_BG = "#151515"
 _SYN_CHROME = "#191919"
 _SYN_BORDER = "#2c2c2c"
 _SYN_TEXT = "#abb2bf"
-_SYN_CMT = "#5c6370"   # comments — italic gray
+_SYN_CMT = "#7f848e"   # comments — italic gray
 _SYN_STR = "#98c379"   # strings  — green
 _SYN_KW = "#c678dd"   # keywords — purple
 _SYN_NUM = "#d19a66"   # numbers  — orange
@@ -85,39 +88,6 @@ _GENERIC_KW = frozenset({
 })
 
 
-_CODE_MENU_STYLE = f"""
-    QMenu {{
-        background-color: #202020;
-        color: {_TEXT};
-        border: 1px solid {_BORDER};
-        border-radius: 6px;
-        padding: 5px;
-        font-family: 'JetBrains Mono', 'Fira Code', monospace;
-        font-size: 11px;
-    }}
-    QMenu::item {{
-        background-color: transparent;
-        color: {_TEXT};
-        padding: 6px 22px 6px 10px;
-        border-radius: 4px;
-    }}
-    QMenu::item:selected {{
-        background-color: {_SURFACE_2};
-        color: {_TEXT};
-    }}
-    QMenu::item:disabled {{
-        color: {_TEXT_3};
-        background-color: transparent;
-        padding: 5px 22px 5px 10px;
-    }}
-    QMenu::separator {{
-        height: 1px;
-        background: {_BORDER};
-        margin: 5px 6px;
-    }}
-"""
-
-
 def _extract_fenced_code_blocks(text: str) -> list:
     """Return raw fenced-code block bodies from markdown text."""
     if not text:
@@ -132,10 +102,107 @@ def _copy_to_clipboard(text: str) -> None:
     QApplication.clipboard().setText(text or "")
 
 
-def _build_code_context_menu(parent, code_blocks: list, copy_message: str = ""):
-    """Build an opaque context menu for copying code blocks/message text."""
+_ZWSP = "\u200b"
+# A run is text with no space in it; inline tags (syntax-colour spans, <code>, <a>) do not end one.
+# Matching every run (not only long ones) keeps a match from ever starting inside a tag.
+_RUN_RE = re.compile(r"(?:<[^>]+>|&[#\w]+;|[^\s<&\u200b])+")
+_RUN_PIECE_RE = re.compile(r"(<[^>]+>)|([_,;=.:/?|()\-])|(&[#\w]+;|[^<&])")
+
+
+def _soften(markup: str) -> str:
+    """Let long unbroken tokens (paths, hashes, WKT) wrap instead of being clipped.
+
+    Adds zero-width spaces to the rendered HTML only (after separators, else every 12
+    characters), so the raw text the Copy actions use stays clean. Idempotent: a softened
+    run no longer counts as long.
+    """
+    def _run(m):
+        run = m.group(0)
+        if len(run) < 25:
+            return run
+        pieces = _RUN_PIECE_RE.findall(run)
+        if sum(1 for tag, _sep, _char in pieces if not tag) < 25:
+            return run
+        out, since = [], 0
+        for tag, sep, char in pieces:
+            out.append(tag or sep or char)
+            if tag:
+                continue
+            since = 0 if sep else since + 1
+            if sep or since == 12:
+                out.append(_ZWSP)
+                since = 0
+        return "".join(out)
+
+    return _RUN_RE.sub(_run, markup)
+
+
+def _plain_html(text: str) -> str:
+    """User / error / tool text shown literally: indentation kept, long tokens may wrap."""
+    return f'<div style="white-space:pre-wrap;">{_soften(html.escape(text))}</div>'
+
+
+def _selection_text(label) -> str:
+    """The label's mouse selection as plain text: no soft-wrap marks, real newlines."""
+    return label.selectedText().replace(_ZWSP, "").replace("\u2029", "\n").replace("\u2028", "\n")
+
+
+class SelectableLabel(QLabel):
+    """Transcript text label: clean Ctrl+C, link targets on hover, and cheap size queries.
+
+    Every QLabel.heightForWidth() / sizeHint() call lays the whole rich-text document out
+    again (sizeHint() at several trial widths), and the layouts ask many times per frame.
+    The answers are cached per width until the text changes. A label whose width the bubble
+    has fixed reports its height at that width, not at Qt's wider trial width, which is too
+    short as soon as the text wraps.
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self._heights = {}
+        # A markdown link's label can differ from its target: show where it really goes.
+        self.linkHovered.connect(self._show_link_target)
+
+    def _show_link_target(self, url: str) -> None:
+        # Plain text stays on one line; a long or odd target is escaped and allowed to wrap.
+        plain = len(url) <= 90 and "<" not in url
+        self.setToolTip(url if plain else f"<qt>{html.escape(_soften(url))}</qt>")
+
+    def setText(self, text: str) -> None:
+        self._heights = {}
+        super().setText(text)
+
+    def changeEvent(self, event):
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._heights = {}
+        super().changeEvent(event)
+
+    def heightForWidth(self, width: int) -> int:
+        height = self._heights.get(width)
+        if height is None:
+            height = self._heights[width] = super().heightForWidth(width)
+        return height
+
+    def sizeHint(self):
+        width = self.minimumWidth()
+        if width > 0 and width == self.maximumWidth():
+            return QSize(width, self.heightForWidth(width))
+        return super().sizeHint()
+
+    def minimumSizeHint(self):
+        return self.sizeHint() if self.minimumWidth() == self.maximumWidth() else super().minimumSizeHint()
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Copy) and self.hasSelectedText():
+            _copy_to_clipboard(_selection_text(self))
+            return
+        super().keyPressEvent(event)
+
+
+def _build_code_context_menu(parent, code_blocks: list, copy_message: str = "", selection: str = ""):
+    """Build an opaque context menu for copying the selection, code blocks or the message text."""
     menu = QMenu(parent)
-    menu.setStyleSheet(_CODE_MENU_STYLE)
+    menu.setStyleSheet(menu_qss())
     title = menu.addAction(
         QCoreApplication.translate("MessageBubble", "Code block")
         if code_blocks else QCoreApplication.translate("MessageBubble", "Message")
@@ -145,24 +212,29 @@ def _build_code_context_menu(parent, code_blocks: list, copy_message: str = ""):
     for index, code in enumerate(code_blocks):
         label = (
             QCoreApplication.translate("MessageBubble", "Copy code")
-            if len(code_blocks) == 1 else QCoreApplication.translate("MessageBubble", "Copy code block {number}").format(
-                number=index + 1
-            )
+            if len(code_blocks) == 1
+            else QCoreApplication.translate("MessageBubble", "Copy code block {number}").format(number=index + 1)
         )
         action = menu.addAction(label)
         action.triggered.connect(lambda _checked=False, c=code: _copy_to_clipboard(c))
 
-    if copy_message and not code_blocks:
+    if copy_message:
+        if code_blocks:
+            menu.addSeparator()
         action = menu.addAction(QCoreApplication.translate("MessageBubble", "Copy message"))
         action.triggered.connect(lambda _checked=False, t=copy_message: _copy_to_clipboard(t))
+    if selection:
+        action = menu.addAction(QCoreApplication.translate("MessageBubble", "Copy selection"))
+        action.triggered.connect(lambda _checked=False, t=selection: _copy_to_clipboard(t))
     return menu
 
 
 def _show_code_context_menu(parent, label, pos, text: str):
     blocks = _extract_fenced_code_blocks(text)
-    if not blocks and not text:
+    selection = _selection_text(label) if label.hasSelectedText() else ""
+    if not blocks and not text and not selection:
         return
-    menu = _build_code_context_menu(parent, blocks, copy_message=text)
+    menu = _build_code_context_menu(parent, blocks, copy_message=text, selection=selection)
     menu.exec(label.mapToGlobal(pos))
 
 
@@ -291,7 +363,7 @@ def _render_md_table(match) -> str:
     table_text = "\n".join(rendered_lines)
 
     pre_style = (
-        f"margin:0; color:{_TEXT_2}; font-size:{fs(12)}px; line-height:1.45; "
+        f"margin:0; color:{_TEXT_2}; font-size:{fs(12)}px; line-height:145%; "
         f"font-family:{MONO_STACK}; white-space:pre;"
     )
     return (
@@ -302,8 +374,73 @@ def _render_md_table(match) -> str:
     )
 
 
-def _md_to_html(text: str) -> str:
+_CODE_SPAN_RE = re.compile(r"`([^`]+)`")
+_MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
+# Runs on html-escaped text: stop at an escaped quote or angle bracket.
+_URL_RE = re.compile(r"https?://(?:(?!&(?:quot|lt|gt|#x27);)\S)+")
+# Emphasis must hug its text, so "a * b * c", "x ** 2" and "*.shp, *.gpkg" stay literal.
+_BOLD_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_ITALIC_RE = re.compile(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])")
+_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_LIST_ITEM_RE = re.compile(r"(?m)^([ \t]*)([-*]|\d+\.) (.+)$")
+
+
+def _inline_spans(safe: str) -> str:
+    """Inline code, links, bold, italic and strike-through on html-escaped text.
+
+    Code spans and URLs are set aside first, so a ``*`` or ``~`` inside them
+    (QGIS expressions, file globs) is never read as emphasis and dropped.
+    """
+    kept = []
+
+    def _keep(markup: str) -> str:
+        kept.append(markup)
+        return f"\x02{len(kept) - 1}\x02"
+
+    def _link(url: str, label: str) -> str:
+        return _keep(f'<a href="{url}" style="color:{_BLUE};">{label}</a>')
+
+    def _bare_url(m):
+        url = m.group(0).rstrip(".,:!?)*")
+        if url.endswith("://"):
+            return m.group(0)
+        return _link(url, url) + m.group(0)[len(url):]
+
+    safe = _CODE_SPAN_RE.sub(
+        lambda m: _keep(
+            f'<code style="background:{_SURFACE_2}; color:{_TEXT}; '
+            f'border:1px solid {_BORDER}; '
+            f'border-radius:3px; padding:1px 4px; font-family:{MONO_STACK}; '
+            f'font-size:{fs(11.5)}px;">{m.group(1)}</code>'
+        ),
+        safe,
+    )
+    safe = _MD_LINK_RE.sub(lambda m: _link(m.group(2), m.group(1)), safe)
+    safe = _URL_RE.sub(_bare_url, safe)
+    safe = _BOLD_RE.sub(r"<b>\1</b>", safe)
+    safe = _ITALIC_RE.sub(r"<i>\1</i>", safe)
+    safe = _STRIKE_RE.sub(r"<s>\1</s>", safe)
+    return re.sub(r"\x02(\d+)\x02", lambda m: kept[int(m.group(1))], safe)
+
+
+def _list_items(safe: str) -> str:
+    """``- item`` / ``* item`` / ``1. item`` lines → indented rows; two spaces of indent is one level."""
+    def _item(m):
+        depth = min(len(m.group(1).replace("\t", "  ")) // 2, 4)
+        marker = "•" if m.group(2) in "-*" else m.group(2)
+        return (
+            f'<div style="margin:2px 0 2px {14 + 14 * depth}px; color:{_TEXT};">'
+            f'<span style="color:{_TEXT_3};">{marker}&nbsp;&nbsp;</span>{m.group(3)}</div>'
+        )
+
+    return _LIST_ITEM_RE.sub(_item, safe)
+
+
+def _md_to_html(text: str, lead: bool = True) -> str:
     """Convert a small subset of Markdown to HTML, safe for QLabel RichText.
+
+    ``lead=False`` is for text that continues an answer in a further label: Qt applies the
+    wrapper's line height to the first block only, so only the answer's opening block gets it.
 
     Processing order:
     1. html.escape the whole string so < > & are safe.
@@ -334,7 +471,7 @@ def _md_to_html(text: str) -> str:
             f'{header}'
             f'<tr><td style="padding:10px 12px;">'
             f'<pre style="margin:0; font-family:{MONO_STACK}; font-size:{fs(12)}px; '
-            f'line-height:1.5; color:{_SYN_TEXT}; white-space:pre-wrap;">{highlighted}</pre>'
+            f'line-height:150%; color:{_SYN_TEXT}; white-space:pre-wrap;">{highlighted}</pre>'
             f'</td></tr></table>'
         )
         placeholder = f"\x00CODE{len(code_blocks)}\x00"
@@ -376,39 +513,22 @@ def _md_to_html(text: str) -> str:
         safe,
     )
 
-    # Bullet list items — gentle indent, no heavy dash
+    # Block quote lines and horizontal rules.
     safe = re.sub(
-        r"(?m)^- (.+)$",
+        r"(?m)^&gt; ?(.*)$",
         lambda m: (
-            f'<div style="margin:2px 0 2px 14px; color:{_TEXT};">'
-            f'<span style="color:{_TEXT_3};">•&nbsp;&nbsp;</span>{m.group(1)}</div>'
+            f'<div style="margin:2px 0 2px 4px; color:{_TEXT_2};">'
+            f'<span style="color:{_TEXT_3};">│&nbsp;</span>{m.group(1)}</div>'
         ),
         safe,
     )
-
-    # Numbered list items
     safe = re.sub(
-        r"(?m)^(\d+)\. (.+)$",
-        lambda m: (
-            f'<div style="margin:2px 0 2px 14px; color:{_TEXT};">'
-            f'<span style="color:{_TEXT_3};">{m.group(1)}.&nbsp;&nbsp;</span>{m.group(2)}</div>'
-        ),
+        r"(?m)^ {0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$",
+        f'<div style="margin:8px 0; font-size:1px; background-color:{_BORDER};">&nbsp;</div>',
         safe,
     )
 
-    safe = re.sub(
-        r"`([^`]+)`",
-        lambda m: (
-            f'<code style="background:{_SURFACE_2}; color:{_TEXT}; '
-            f'border:1px solid {_BORDER}; '
-            f'border-radius:3px; padding:1px 4px; font-family:{MONO_STACK}; '
-            f'font-size:{fs(11.5)}px;">{m.group(1)}</code>'
-        ),
-        safe,
-    )
-
-    safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
-    safe = re.sub(r"\*(.+?)\*", r"<i>\1</i>", safe)
+    safe = _inline_spans(_list_items(safe))
 
     safe = _wrap_loose_text(safe)
 
@@ -418,8 +538,8 @@ def _md_to_html(text: str) -> str:
         safe = safe.replace(f"\x00TABLE{i}\x00", block)
 
     # Wrap in prose container for consistent line-height and font
-    return (
-        f'<div style="line-height:1.6; font-size:{fs(13)}px; color:{_TEXT};'
+    return _soften(
+        f'<div style="{"line-height:160%; " if lead else ""}font-size:{fs(13)}px; color:{_TEXT};'
         f' font-family:{sans_family()};">'
         f'{safe}</div>'
     )
@@ -449,47 +569,6 @@ def _wrap_loose_text(safe: str) -> str:
     if out and out[-1].startswith('<p style="margin:0 0 8px 0;">'):
         out[-1] = out[-1].replace("margin:0 0 8px 0;", "margin:0;", 1)
     return "".join(out)
-
-
-def _md_inline(text: str) -> str:
-    """Streaming path — inline markdown only, no fenced code blocks.
-
-    Applies bold, italic, inline code, and bullet points.
-    Fenced code blocks are intentionally skipped to avoid showing a half-rendered
-    fence while the closing ``` has not arrived yet during streaming.
-    """
-    safe = html.escape(text)
-
-    # Bullet list items — gentle indent, small dot
-    safe = re.sub(
-        r"(?m)^- (.+)$",
-        lambda m: (
-            f'<div style="margin:2px 0 2px 14px; color:{_TEXT};">'
-            f'<span style="color:{_TEXT_3};">•&nbsp;&nbsp;</span>{m.group(1)}</div>'
-        ),
-        safe,
-    )
-
-    # Inline code
-    safe = re.sub(
-        r"`([^`]+)`",
-        lambda m: (
-            f'<code style="background:{_SURFACE_2}; color:{_TEXT}; '
-            f'border:1px solid {_BORDER}; '
-            f'border-radius:3px; padding:1px 4px; font-family:{MONO_STACK}; '
-            f'font-size:{fs(11.5)}px;">{m.group(1)}</code>'
-        ),
-        safe,
-    )
-
-    # Bold then italic
-    safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
-    safe = re.sub(r"\*(.+?)\*", r"<i>\1</i>", safe)
-
-    safe = re.sub(r'</div>\n', '</div>', safe)
-    safe = re.sub(r'\n<div', '<div', safe)
-    safe = safe.replace("\n", "<br>")
-    return safe
 
 
 def _count_complete_fenced_blocks(text: str) -> int:
@@ -570,9 +649,9 @@ class MessageBubble(QFrame):
         layout.setContentsMargins(14, 9, 14, 9)
         layout.setSpacing(0)
 
-        initial_html = html.escape(self.text).replace("\n", "<br>") if self.text else ""
+        initial_html = _plain_html(self.text) if self.text else ""
 
-        self.text_label = QLabel(initial_html)
+        self.text_label = SelectableLabel(initial_html)
         self.text_label.setWordWrap(True)
         self.text_label.setMinimumWidth(0)  # allow label to shrink to viewport width
         self.text_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
@@ -587,27 +666,28 @@ class MessageBubble(QFrame):
         font = QFont()
         font.setPixelSize(fs(13))
         if self.is_tool:
-            font = QFont("JetBrains Mono", fs(12))
-            font.setStyleHint(QFont.StyleHint.Monospace)
+            font = mono_font(12)
         self.text_label.setFont(font)
         family = MONO_STACK if self.is_tool else sans_family()
-        self.text_label.setStyleSheet(f"""
+        self.text_label.setStyleSheet(f"""QLabel {{
             color: {text_color};
             background: transparent;
             border: none;
             font-family: {family};
             font-size: {fs(12 if self.is_tool else 13)}px;
-        """)
+        }}""")
 
         layout.addWidget(self.text_label)
 
         # Hover-to-download for agent answers: save the response as Markdown.
         if not self.is_user and not self.is_tool:
-            HoverDownloadButton(self, self._save, tooltip=QCoreApplication.translate("MessageBubble", "Save response (.md)"))
+            HoverDownloadButton(
+                self, self._save, tooltip=QCoreApplication.translate("MessageBubble", "Save response (.md)")
+            )
 
     def _save(self):
         text = self.text or self._last_text or ""
-        save_text(self, text, _safe_name(text.split("\n", 1)[0], "response", ".md"))
+        return save_text(self, text, _safe_name(text.split("\n", 1)[0], "response", ".md"))
 
     def _show_context_menu(self, pos):
         text = self.text or self._last_text or ""
@@ -629,7 +709,16 @@ class MessageBubble(QFrame):
         self._entrance_anim.setStartValue(0.0)
         self._entrance_anim.setEndValue(1.0)
         self._entrance_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        # Drop the effect once faded in: a bubble that keeps one is painted from a cached pixmap
+        # and can come up blank after it was scrolled out of view and back.
+        self._entrance_anim.finished.connect(self._clear_entrance_effect)
         self._entrance_anim.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+
+    def _clear_entrance_effect(self):
+        try:
+            self.setGraphicsEffect(None)
+        except RuntimeError:  # bubble already deleted
+            pass
 
     def hasHeightForWidth(self):
         return True
@@ -656,7 +745,7 @@ class MessageBubble(QFrame):
 
     def set_text(self, text: str):
         self.text = text
-        self.text_label.setText(html.escape(text))
+        self.text_label.setText(_plain_html(text))
 
     def set_streaming_text(self, text: str):
         """Streaming path — delta-only markdown + cursor, auto-promotes to full.
@@ -691,35 +780,7 @@ class MessageBubble(QFrame):
 
         html_delta = html.escape(delta)
 
-        def _inline_transforms(chunk: str) -> str:
-            # Bullet list items (line-start only)
-            chunk = re.sub(
-                r"(?m)^- (.+)$",
-                lambda m: (
-                    f'<div style="margin:2px 0 2px 14px; color:{_TEXT};">'
-                    f'<span style="color:{_TEXT_3};">•&nbsp;&nbsp;</span>{m.group(1)}</div>'
-                ),
-                chunk,
-            )
-            # Inline code
-            chunk = re.sub(
-                r"`([^`]+)`",
-                lambda m: (
-                    f'<code style="background:{_SURFACE_2}; color:{_TEXT}; '
-                    f'border:1px solid {_BORDER}; '
-                    f'border-radius:3px; padding:1px 4px; font-family:{MONO_STACK}; '
-                    f'font-size:{fs(11.5)}px;">{m.group(1)}</code>'
-                ),
-                chunk,
-            )
-            # Bold then italic
-            chunk = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", chunk)
-            chunk = re.sub(r"\*(.+?)\*", r"<i>\1</i>", chunk)
-            # Newlines
-            chunk = chunk.replace("\n", "<br>")
-            return chunk
-
-        processed = _inline_transforms(html_delta)
+        processed = _inline_spans(_list_items(html_delta)).replace("\n", "<br>")
         self._last_html += processed
         self.text_label.setText(self._last_html + cursor)
 
@@ -733,7 +794,7 @@ class MessageBubble(QFrame):
         if not self.is_user and not self.is_tool and not self.is_error:
             self.text_label.setText(_md_to_html(text))
         else:
-            self.text_label.setText(html.escape(text).replace("\n", "<br>"))
+            self.text_label.setText(_plain_html(text))
 
 
 class MessageContainer(QWidget):
@@ -753,6 +814,7 @@ class MessageContainer(QWidget):
         parent=None,
     ):
         super().__init__(parent)
+        self._is_user = is_user
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
 
         outer = QVBoxLayout(self)
@@ -775,6 +837,12 @@ class MessageContainer(QWidget):
             row.addWidget(self.bubble)
 
         outer.addLayout(row)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._is_user:
+            # A left gutter keeps user and agent bubbles apart when the dock is narrower than the 440 px cap.
+            self.bubble.setMaximumWidth(max(120, min(440, int((event.size().width() - 32) * 0.85))))
 
     def set_streaming_text(self, text: str):
         self.bubble.set_streaming_text(text)

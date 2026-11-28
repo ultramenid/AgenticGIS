@@ -7,26 +7,35 @@ Types: bar, hbar, line, pie, scatter, sankey.
 
 Interactive: hover a bar / line point / pie slice / sankey flow to highlight it and
 read the value in a tooltip that follows the cursor. Click to pin the
-tooltip in place; click again or move off the chart to unpin.
-Right-click to copy the data as TSV.
+tooltip in place; click again or move off the chart to unpin. With keyboard
+focus the arrow keys step through the values and Escape unpins.
+Right-click for a menu to copy the data as TSV or save the chart.
 """
+
+import math
 
 from qgis.PyQt.QtCore import QCoreApplication, Qt, QPoint, QPointF, QSize, QRect, QRectF
 from qgis.PyQt.QtGui import (
     QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QBrush, QPolygon, QGuiApplication,
 )
-from qgis.PyQt.QtWidgets import QFrame, QSizePolicy
+from qgis.PyQt.QtWidgets import QFrame, QMenu, QSizePolicy
 
 from .backend_feedback import display_backend_feedback
-from .downloadable import HoverDownloadButton, save_widget_png, _safe_name
-from .formatting import localize_decimal
+from .downloadable import HoverDownloadButton, button_size, save_widget_png, _safe_name
+from .formatting import format_number, localize_decimal
 from .theme import (
+    fs,
+    menu_qss,
     ui_font,
-    DOCK_SURFACE as _INPUT_BG,
+    DOCK_SURFACE as _SURFACE,
     DOCK_BORDER as _BORDER,
     DOCK_TEXT as _TEXT,
     DOCK_TEXT_2 as _TEXT_2,
     DOCK_TEXT_3 as _TEXT_3,
+    DOCK_BLUE,
+    DOCK_DANGER,
+    DOCK_SUCCESS,
+    DOCK_WARN,
 )
 
 # Design tokens — darker, softer (match chat_dock.py)
@@ -35,9 +44,38 @@ from .theme import (
 GRADIENT_START = "#79a883"
 GRADIENT_END = "#d9a35f"
 
+# Rows drawn per chart type; a pie folds everything past its sixth slice into "Other".
+_LIMITS = {"bar": 10, "hbar": 20, "line": 20, "scatter": 500, "sankey": 60}
+_PIE_SLICES = 7
+
 
 def _font(size, weight=QFont.Weight.Normal):
     return ui_font(size + 2, weight)
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _mix(a, b, ratio):
+    a, b = QColor(a), QColor(b)
+    return QColor(
+        round(a.red() + (b.red() - a.red()) * ratio),
+        round(a.green() + (b.green() - a.green()) * ratio),
+        round(a.blue() + (b.blue() - a.blue()) * ratio),
+    )
+
+
+def _categorical_color(index):
+    """Eight theme-derived hues for charts where colour names a category (pie, sankey).
+
+    Neighbours alternate hue and lightness, so they stay apart for colour-blind readers too.
+    """
+    i = index % 8
+    if i < 4:
+        return QColor((DOCK_BLUE, DOCK_WARN, DOCK_DANGER, DOCK_SUCCESS)[i])
+    source = (DOCK_WARN, DOCK_BLUE, DOCK_SUCCESS, DOCK_DANGER)[i - 4]
+    return _mix(source, _SURFACE, 0.45) if i % 2 == 0 else _mix(source, _TEXT, 0.55)
 
 
 class ChartWidget(QFrame):
@@ -51,21 +89,20 @@ class ChartWidget(QFrame):
         super().__init__(parent)
         self.chart_data = chart_data
         self.chart_type = chart_data.get("chart_type", "bar")
+        if self.chart_type not in ("bar", "hbar", "line", "pie", "scatter", "sankey"):
+            self.chart_type = "bar"
         self.title = chart_data.get("title", "")
         self.data = chart_data.get("data", [])
+        if not isinstance(self.data, list):
+            self.data = []
         # Custom color palette. None or empty falls back to the gradient.
         # The list cycles if shorter than the data — caller can supply
         # 1-N entries and we'll repeat.
         raw_colors = chart_data.get("colors") or []
         self._custom_colors = [str(c) for c in raw_colors if isinstance(c, str) and c]
+        self._valid = self._valid_rows()
+        self._mode_cache = None
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setStyleSheet(f"""
-            ChartWidget {{
-                background-color: {_INPUT_BG};
-                border: 1px solid {_BORDER};
-                border-radius: 12px;
-            }}
-        """)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         # Hit-test regions populated by _draw_*.
         self._hit_regions = []
@@ -74,114 +111,239 @@ class ChartWidget(QFrame):
         self._cursor_pos = QPoint(0, 0)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        # Hover-to-download: save the chart as a PNG image.
-        HoverDownloadButton(self, self._save, tooltip=QCoreApplication.translate("ChartWidget", "Save chart (PNG)"))
+        # Tab reaches the chart (a click does not, so the composer keeps its focus).
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setAccessibleName(str(display_backend_feedback(self.title) or ""))
+        self.setAccessibleDescription("; ".join(
+            ", ".join(format_number(v) for v in row.values()) for row in self._valid[:20]
+        ))
+        # Save the chart as a PNG image.
+        HoverDownloadButton(
+            self, self._save, tooltip=QCoreApplication.translate("ChartWidget", "Save chart (PNG)"), persistent=True
+        )
 
     def _save(self):
-        save_widget_png(self, self, _safe_name(self.title, "chart", ".png"))
+        # Export a fresh copy at a fixed width: the live chart is as narrow as the dock and may
+        # carry a pinned tooltip.
+        clone = ChartWidget(self.chart_data)
+        clone.resize(800, 100)
+        clone.resize(800, clone.sizeHint().height())
+        try:
+            return save_widget_png(self, clone, _safe_name(self.title, "chart", ".png"))
+        finally:
+            clone.deleteLater()
+
+    # ── Data and layout ──────────────────────────────────────────────────
+
+    def _valid_rows(self):
+        """Rows this chart type can draw; non-finite numbers would poison every scale."""
+        rows = [d for d in self.data if isinstance(d, dict)]
+        if self.chart_type == "scatter":
+            return [d for d in rows if _finite(d.get("x")) and _finite(d.get("y"))]
+        rows = [d for d in rows if _finite(d.get("value"))]
+        if self.chart_type == "sankey":
+            return [d for d in rows if d["value"] > 0 and "source" in d and "target" in d]
+        if self.chart_type == "pie":
+            return [d for d in rows if d["value"] > 0]
+        return rows
+
+    def _mode(self):
+        """Chart type actually drawn: vertical bars become rows when their labels would not fit."""
+        if self.chart_type != "bar" or not self._valid:
+            return self.chart_type
+        if self._mode_cache is None or self._mode_cache[0] != self.width():
+            bars = self._valid[:_LIMITS["bar"]]
+            fm = QFontMetrics(_font(8))
+            need = min(
+                max(fm.horizontalAdvance(str(b.get("label", ""))) for b in bars),
+                fm.horizontalAdvance("n" * 10),
+            )
+            gutter = max(fm.horizontalAdvance(format_number(b["value"])) for b in bars) + 6
+            # Same arithmetic as _draw_bar: a label gets its whole slot, and one pixel covers rounding.
+            fits = int((self.width() - 32 - gutter) / len(bars)) >= need + 1
+            self._mode_cache = (self.width(), "bar" if fits else "hbar")
+        return self._mode_cache[1]
+
+    def _legend_below(self):
+        # Beside the pie a legend gets under half the card, which cuts class names short in a narrow dock.
+        return self.width() < fs(400)
+
+    def _note(self):
+        """Footnote that says when the chart is not the whole data."""
+        shown = len(self._valid)
+        if self._mode() != "pie":
+            shown = min(shown, _LIMITS[self._mode()])
+        if not shown:
+            return ""
+        total = self.chart_data.get("total_rows")
+        total = max(len(self.data), total if isinstance(total, int) else 0)
+        truncated = self.chart_data.get("truncated")
+        scanned = self.chart_data.get("scanned_features")
+        parts = []
+        if shown < total:
+            parts.append(QCoreApplication.translate("ChartWidget", "Showing {shown} of {total}").format(
+                shown=format_number(shown), total=format_number(total)
+            ))
+        elif truncated and not scanned:
+            parts.append(QCoreApplication.translate("ChartWidget", "Showing the first {shown}").format(
+                shown=format_number(shown)
+            ))
+        if truncated and scanned:
+            parts.append(QCoreApplication.translate("ChartWidget", "Based on the first {scanned} features").format(
+                scanned=format_number(scanned)
+            ))
+        return " · ".join(parts)
 
     def minimumSizeHint(self):
         return QSize(100, 180)
 
     def sizeHint(self):
-        if self.chart_type == "hbar":
-            return QSize(400, 64 + 24 * max(1, min(len(self.data), 20)))
-        if self.chart_type == "sankey":
+        mode = self._mode()
+        if mode == "hbar":
+            return QSize(400, fs(64) + fs(24) * max(1, min(len(self._valid), _LIMITS["hbar"])))
+        if mode == "sankey":
             return QSize(400, 320)
+        if mode == "pie" and self._legend_below():
+            return QSize(400, 260 + fs(18) * min(len(self._valid), _PIE_SLICES))
         return QSize(400, 260)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.updateGeometry()  # the height depends on the width (bar → rows, pie legend below)
+
+    # ── Painting ─────────────────────────────────────────────────────────
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
         try:
-            painter.fillRect(self.rect(), QColor(_INPUT_BG))
-
-            pad = 16
-            rect = self.rect().adjusted(pad, pad, -pad, -pad)
-
-            title_h = 0
-            if self.title:
-                font = _font(10, QFont.Weight.Bold)
-                painter.setFont(font)
-                painter.setPen(QColor(_TEXT))
-                painter.drawText(
-                    rect.left(), rect.top(), rect.width(), 20,
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, display_backend_feedback(self.title)
-                )
-                title_h = 24
-
-            chart_rect = rect.adjusted(0, title_h, 0, 0)
-
-            # Clear and rebuild hit regions each paint
-            self._hit_regions = []
-
-            if not self.data:
-                self._draw_empty(painter, chart_rect)
-            elif self.chart_type == "bar":
-                self._draw_bar(painter, chart_rect)
-            elif self.chart_type == "line":
-                self._draw_line(painter, chart_rect)
-            elif self.chart_type == "pie":
-                self._draw_pie(painter, chart_rect)
-            elif self.chart_type == "hbar":
-                self._draw_hbar(painter, chart_rect)
-            elif self.chart_type == "scatter":
-                self._draw_scatter(painter, chart_rect)
-            elif self.chart_type == "sankey":
-                self._draw_sankey(painter, chart_rect)
-
-            # Highlight the hovered or pinned element with a thin outline
-            active = self._pinned_index if self._pinned_index >= 0 else self._hover_index
-            if active >= 0 and active < len(self._hit_regions):
-                region = self._hit_regions[active]
-                kind = region["kind"]
-                painter.save()
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                if kind == "bar":
-                    _rect = region["rect"]
-                    painter.setPen(QPen(QColor(_TEXT), 1.5))
-                    painter.drawRect(_rect.adjusted(-1, -1, 1, 1))
-                elif kind == "line":
-                    _rect = region["rect"]
-                    painter.setBrush(QBrush(QColor(_TEXT)))
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.drawEllipse(_rect)
-                painter.restore()
-                self._draw_inspector(painter, chart_rect, region)
-        except Exception:  # nosec B110
-            pass
+            self._paint(painter)
+        except Exception:
+            try:
+                self._paint_failed(painter)
+            except Exception:  # nosec B110
+                pass
         finally:
             painter.end()
+
+    def _paint_failed(self, painter):
+        self._hit_regions = []
+        painter.setClipping(False)
+        painter.setFont(_font(9))
+        painter.setPen(QColor(_TEXT_3))
+        painter.drawText(
+            self.rect(), Qt.AlignmentFlag.AlignCenter, QCoreApplication.translate("ChartWidget", "Could not draw chart")
+        )
+
+    def _paint(self, painter):
+        painter.setPen(QPen(QColor(DOCK_BLUE if self.hasFocus() else _BORDER), 1))
+        painter.setBrush(QBrush(QColor(_SURFACE)))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+
+        pad = 16
+        rect = self.rect().adjusted(pad, pad, -pad, -pad)
+
+        title_h = 0
+        if self.title:
+            font = _font(10, QFont.Weight.Bold)
+            painter.setFont(font)
+            painter.setPen(QColor(_TEXT))
+            # Stop short of the save button, which overlaps the padding by all but 10 px of its width.
+            title = QFontMetrics(font).elidedText(
+                str(display_backend_feedback(self.title)), Qt.TextElideMode.ElideRight,
+                rect.width() - button_size() + 6,
+            )
+            painter.drawText(
+                rect.left(), rect.top(), rect.width(), fs(20),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title
+            )
+            title_h = fs(24)
+
+        note = self._note()
+        note_h = 0
+        if note:
+            font = _font(8)
+            painter.setFont(font)
+            painter.setPen(QColor(_TEXT_3))
+            fm = QFontMetrics(font)
+            # Two parts may not fit one line in a narrow dock; stack them rather than cut the second one off.
+            lines = [note] if fm.horizontalAdvance(note) <= rect.width() else note.split(" · ")
+            note_h = fm.height() * len(lines) + 6
+            for i, line in enumerate(lines):
+                painter.drawText(
+                    rect.left(), rect.bottom() - note_h + 6 + i * fm.height(), rect.width(), fm.height(),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm.elidedText(line, Qt.TextElideMode.ElideRight, rect.width()),
+                )
+
+        chart_rect = rect.adjusted(0, title_h, 0, -note_h)
+
+        # Clear and rebuild hit regions each paint
+        self._hit_regions = []
+
+        mode = self._mode()
+        rows = self._valid if mode == "pie" else self._valid[:_LIMITS[mode]]
+        painter.save()
+        painter.setClipRect(chart_rect.adjusted(-4, -4, 4, 4))
+        if not rows:
+            self._draw_empty(painter, chart_rect)
+        elif mode == "bar":
+            self._draw_bar(painter, chart_rect, rows)
+        elif mode == "line":
+            self._draw_line(painter, chart_rect, rows)
+        elif mode == "pie":
+            self._draw_pie(painter, chart_rect, rows)
+        elif mode == "hbar":
+            self._draw_hbar(painter, chart_rect, rows)
+        elif mode == "scatter":
+            self._draw_scatter(painter, chart_rect, rows)
+        elif mode == "sankey":
+            self._draw_sankey(painter, chart_rect, rows)
+        painter.restore()
+
+        # Highlight the hovered or pinned element with a thin outline
+        active = self._active_index()
+        if 0 <= active < len(self._hit_regions):
+            region = self._hit_regions[active]
+            kind = region["kind"]
+            painter.save()
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if kind == "bar":
+                _rect = region["rect"]
+                painter.setPen(QPen(QColor(_TEXT), 1.5))
+                painter.drawRect(_rect.adjusted(-1, -1, 1, 1))
+            elif kind == "line":
+                _rect = region["rect"]
+                painter.setBrush(QBrush(QColor(_TEXT)))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(_rect)
+            painter.restore()
+            self._draw_inspector(painter, chart_rect, region)
 
     def _add_hit_region(self, **region):
         self._hit_regions.append(region)
 
-    def _color_at(self, index, total=None):
+    def _color_at(self, index, total=None, categorical=False):
         """Return the QColor for the i-th data point.
 
         If a custom palette was supplied via chart_data["colors"],
-        cycle through it. Otherwise interpolate across the default
-        A-to-B gradient.
+        cycle through it. Otherwise use the categorical hues when colour
+        names the category, else interpolate across the default A-to-B gradient.
         """
         if self._custom_colors:
             return QColor(self._custom_colors[index % len(self._custom_colors)])
+        if categorical:
+            return _categorical_color(index)
         total = max(1, int(total or len(self.data) or 1))
         if total == 1:
             ratio = 0.0
         else:
             ratio = max(0.0, min(1.0, index / float(total - 1)))
-        start = QColor(GRADIENT_START)
-        end = QColor(GRADIENT_END)
-        r = int(round(start.red() + (end.red() - start.red()) * ratio))
-        g = int(round(start.green() + (end.green() - start.green()) * ratio))
-        b = int(round(start.blue() + (end.blue() - start.blue()) * ratio))
-        return QColor(r, g, b)
+        return _mix(GRADIENT_START, GRADIENT_END, ratio)
 
     def _format_value(self, value):
-        if isinstance(value, float):
-            return localize_decimal(f"{value:.3f}".rstrip("0").rstrip("."))
-        return str(value)
+        return format_number(value)
 
     def _draw_inspector(self, painter, chart_rect, region):
         label = str(region.get("label", ""))
@@ -197,11 +359,13 @@ class ChartWidget(QFrame):
         font_value = _font(9, QFont.Weight.Bold)
         fm_label = QFontMetrics(font_label)
         fm_value = QFontMetrics(font_value)
-        label = fm_label.elidedText(label, Qt.TextElideMode.ElideRight, 160)
-        value = fm_value.elidedText(value, Qt.TextElideMode.ElideRight, 160)
+        # The tooltip is the one place a full name can be read, so it may use the whole chart width.
+        text_w = max(60, chart_rect.width() - 28)
+        label = fm_label.elidedText(label, Qt.TextElideMode.ElideMiddle, text_w)
+        value = fm_value.elidedText(value, Qt.TextElideMode.ElideRight, text_w)
 
         w = max(fm_label.horizontalAdvance(label), fm_value.horizontalAdvance(value)) + 20
-        h = 44
+        h = fm_label.height() + fm_value.height() + 14
         anchor = region.get("anchor", self._cursor_pos)
         x = anchor.x() + 12
         y = anchor.y() - h - 10
@@ -223,14 +387,14 @@ class ChartWidget(QFrame):
         painter.setFont(font_label)
         painter.setPen(QColor(_TEXT_2))
         painter.drawText(
-            box.adjusted(10, 6, -10, -22),
+            box.left() + 10, box.top() + 6, box.width() - 20, fm_label.height(),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             label,
         )
         painter.setFont(font_value)
         painter.setPen(QColor(_TEXT))
         painter.drawText(
-            box.adjusted(10, 22, -10, -6),
+            box.left() + 10, box.top() + 8 + fm_label.height(), box.width() - 20, fm_value.height(),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             value,
         )
@@ -242,122 +406,129 @@ class ChartWidget(QFrame):
         painter.setPen(QColor(_TEXT_3))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, QCoreApplication.translate("ChartWidget", "No data"))
 
-    def _draw_bar(self, painter, rect):
-        bars = self.data[:10]
-        # Safety: filter out invalid entries
-        bars = [b for b in bars if isinstance(b, dict) and "label" in b and "value" in b]
-        if not bars:
-            return  # Empty handled in paintEvent
-        max_val = max((item["value"] for item in bars if isinstance(item.get("value"), (int, float))), default=1) or 1
+    def _draw_y_axis(self, painter, rect, top, bottom, lo, hi, fm):
+        """Draw min / mid / max tick labels and gridlines; return the x where the plot starts."""
+        ticks = [lo, (lo + hi) / 2, hi]
+        texts = [self._format_value(t) for t in ticks]
+        gutter = max(fm.horizontalAdvance(t) for t in texts) + 6
+        left = rect.left() + gutter
+        for tick, text in zip(ticks, texts):
+            y = int(bottom - (tick - lo) / ((hi - lo) or 1) * (bottom - top))
+            painter.setPen(QPen(QColor(_BORDER), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(left, y, rect.right(), y)
+            painter.setPen(QColor(_TEXT_3))
+            painter.drawText(rect.left(), y - fm.height() // 2, gutter - 6, fm.height(),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text)
+        return left
 
-        bottom = rect.bottom() - 22
-        chart_h = bottom - rect.top() - 16
+    def _draw_bar(self, painter, rect, bars):
+        font = _font(8)
+        fm = QFontMetrics(font)
+        painter.setFont(font)
+        lh = fm.height()
+        values = [b["value"] for b in bars]
+        # Zero is always on the scale, so negative bars hang below it instead of leaving the card.
+        lo, hi = min(0, min(values)), max(0, max(values))
+        span = (hi - lo) or 1
+        top = rect.top() + lh + 2
+        bottom = rect.bottom() - lh - 6 - (lh + 2 if lo < 0 else 0)
+        chart_h = bottom - top
+        left = self._draw_y_axis(painter, rect, top, bottom, lo, hi, fm)
+        zero_y = int(bottom - (0 - lo) / span * chart_h)
         n = len(bars)
-        slot_w = rect.width() / n
+        slot_w = (rect.right() - left) / n
         bar_w = max(4, int(slot_w * 0.62))
 
-        # Grid lines at 50% and 100%
-        grid_pen = QPen(QColor(_BORDER), 1, Qt.PenStyle.DashLine)
-        painter.setPen(grid_pen)
-        for frac in (0.5, 1.0):
-            gy = int(bottom - frac * chart_h)
-            painter.drawLine(rect.left(), gy, rect.right(), gy)
-
         painter.setPen(QPen(QColor(_BORDER), 1))
-        painter.drawLine(rect.left(), bottom, rect.right(), bottom)
+        painter.drawLine(left, zero_y, rect.right(), zero_y)
 
-        font = _font(8)
-        painter.setFont(font)
-
+        active = self._active_index()
         for i, item in enumerate(bars):
-            x = int(rect.left() + i * slot_w + (slot_w - bar_w) / 2)
-            bar_h = int((item["value"] / max_val) * chart_h)
-            y = bottom - bar_h
+            slot_x = int(left + i * slot_w)
+            x = int(slot_x + (slot_w - bar_w) / 2)
+            y = int(bottom - (item["value"] - lo) / span * chart_h)
+            bar_top, bar_h = min(y, zero_y), abs(zero_y - y)
 
             color = self._color_at(i, len(bars))
             # Slightly brighter on hover/pin for a quick visual feedback
-            active = self._pinned_index if self._pinned_index >= 0 else self._hover_index
             if i == active:
                 color = color.lighter(140)
-            painter.fillRect(x, y, bar_w, bar_h, color)
+            painter.fillRect(x, bar_top, bar_w, bar_h, color)
 
-            val = item["value"]
-            val_str = localize_decimal(str(val)) if isinstance(val, float) else str(val)
-            painter.setPen(QColor(_TEXT_2))
-            painter.drawText(x, y - 2, bar_w, 12, Qt.AlignmentFlag.AlignCenter, val_str)
+            # Value outside the bar, and only when it fits the slot: a clipped number reads as another number.
+            val_str = self._format_value(item["value"])
+            if fm.horizontalAdvance(val_str) <= slot_w - 2:
+                painter.setPen(QColor(_TEXT_2))
+                val_y = bar_top - lh - 1 if item["value"] >= 0 else bar_top + bar_h + 1
+                painter.drawText(slot_x, val_y, int(slot_w), lh, Qt.AlignmentFlag.AlignCenter, val_str)
 
-            lbl = QFontMetrics(font).elidedText(
-                str(item.get("label", "")),
-                Qt.TextElideMode.ElideRight,
-                max(12, bar_w),
-            )
+            lbl = fm.elidedText(str(item.get("label", "")), Qt.TextElideMode.ElideRight, max(12, int(slot_w)))
             painter.setPen(QColor(_TEXT_3))
-            painter.drawText(x, bottom + 4, bar_w, 16, Qt.AlignmentFlag.AlignCenter, lbl)
+            painter.drawText(slot_x, rect.bottom() - lh, int(slot_w), lh, Qt.AlignmentFlag.AlignCenter, lbl)
 
             # Hit region spans the full slot (not just the bar) so users
             # can hover the label too.
-            hit = QRect(int(rect.left() + i * slot_w), rect.top(),
-                        int(slot_w), rect.height())
             self._add_hit_region(
                 kind="bar",
-                rect=hit,
+                rect=QRect(slot_x, rect.top(), int(slot_w), rect.height()),
                 label=str(item.get("label", "")),
                 raw_label=str(item.get("raw_label", "")),
                 value=item["value"],
-                anchor=QPoint(x + bar_w // 2, y),
+                anchor=QPoint(x + bar_w // 2, bar_top),
             )
 
     def _active_index(self):
         return self._pinned_index if self._pinned_index >= 0 else self._hover_index
 
-    def _draw_hbar(self, painter, rect):
-        bars = [b for b in self.data[:20] if isinstance(b, dict) and isinstance(b.get("value"), (int, float))]
-        if not bars:
-            return
-        max_val = max(b["value"] for b in bars) or 1
+    def _draw_hbar(self, painter, rect, bars):
+        values = [b["value"] for b in bars]
+        lo, hi = min(0, min(values)), max(0, max(values))
+        span = (hi - lo) or 1
         font = _font(8)
         fm = QFontMetrics(font)
         painter.setFont(font)
-        label_w = min(rect.width() // 3, max(fm.horizontalAdvance(str(b.get("label", ""))) for b in bars) + 10)
-        value_w = max(fm.horizontalAdvance(self._format_value(b["value"])) for b in bars) + 8
+        # +12, not +10: advances are rounded, and a label a fraction wider than its box would be elided.
+        label_w = min(rect.width() // 3, max(fm.horizontalAdvance(str(b.get("label", ""))) for b in bars) + 12)
+        value_w = max(fm.horizontalAdvance(self._format_value(v)) for v in values) + 8
         track = max(1, rect.width() - label_w - value_w)
         row_h = rect.height() / len(bars)
         bar_h = max(4, int(row_h * 0.62))
         x0 = rect.left() + label_w
+        zero_x = int(x0 + (0 - lo) / span * track)
         active = self._active_index()
 
         for i, item in enumerate(bars):
             top = int(rect.top() + i * row_h)
             y = top + int((row_h - bar_h) / 2)
-            w = max(0, int(item["value"] / max_val * track))
+            x = int(x0 + (item["value"] - lo) / span * track)
+            bar_left, w = min(x, zero_x), abs(x - zero_x)
             color = self._color_at(i, len(bars))
             if i == active:
                 color = color.lighter(140)
-            painter.fillRect(x0, y, w, bar_h, color)
+            painter.fillRect(bar_left, y, w, bar_h, color)
 
             lbl = fm.elidedText(str(item.get("label", "")), Qt.TextElideMode.ElideRight, label_w - 10)
             painter.setPen(QColor(_TEXT_3))
             painter.drawText(rect.left(), top, label_w - 10, int(row_h),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
             painter.setPen(QColor(_TEXT_2))
-            painter.drawText(x0 + w + 4, top, value_w, int(row_h),
+            painter.drawText(max(x, zero_x) + 4, top, value_w, int(row_h),
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                              self._format_value(item["value"]))
+            # The whole row is hoverable: an elided label is read in the tooltip.
             self._add_hit_region(
                 kind="bar",
-                rect=QRect(x0, y, max(w, 2), bar_h),
+                rect=QRect(rect.left(), y, rect.width(), bar_h),
                 label=str(item.get("label", "")),
                 raw_label=str(item.get("raw_label", "")),
                 value=item["value"],
-                anchor=QPoint(x0 + w, y),
+                anchor=QPoint(max(x, zero_x), y),
             )
+        if lo < 0:
+            painter.setPen(QPen(QColor(_BORDER), 1))
+            painter.drawLine(zero_x, rect.top(), zero_x, rect.bottom())
 
-    def _draw_scatter(self, painter, rect):
-        pts = [d for d in self.data[:500] if isinstance(d, dict)
-               and all(isinstance(d.get(k), (int, float)) for k in ("x", "y"))]
-        if not pts:
-            self._draw_empty(painter, rect)
-            return
+    def _draw_scatter(self, painter, rect, pts):
         xs = [p["x"] for p in pts]
         ys = [p["y"] for p in pts]
         xmin, xmax = min(xs), max(xs)
@@ -370,9 +541,12 @@ class ChartWidget(QFrame):
         font = _font(8)
         fm = QFontMetrics(font)
         painter.setFont(font)
+        lh = fm.height()
+        x_name = str(self.chart_data.get("x_label") or "x")
+        y_name = str(self.chart_data.get("y_label") or "y")
         y_ticks = [ymin, (ymin + ymax) / 2, ymax]
         gutter = max(fm.horizontalAdvance(self._format_value(float(v))) for v in y_ticks) + 6
-        plot = rect.adjusted(gutter, 6, -8, -20)
+        plot = rect.adjusted(gutter, lh + lh // 2 + 4, -8, -(lh + 6))  # axis name, then half a tick label
 
         def px(v):
             return plot.left() + (v - xmin) / (xmax - xmin) * plot.width()
@@ -388,15 +562,26 @@ class ChartWidget(QFrame):
         painter.drawLine(plot.left(), plot.top(), plot.left(), plot.bottom())
 
         painter.setPen(QColor(_TEXT_3))
+        # Axis names: y above its axis, x at the far end of its axis.
+        painter.drawText(rect.left(), rect.top(), rect.width(), lh,
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         fm.elidedText(y_name, Qt.TextElideMode.ElideRight, rect.width() // 2))
+        painter.drawText(plot.left(), plot.bottom() - lh - 2, plot.width(), lh,
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                         fm.elidedText(x_name, Qt.TextElideMode.ElideRight, plot.width() // 2))
         for v in y_ticks:
-            painter.drawText(rect.left(), int(py(v)) - 8, gutter - 6, 16,
+            painter.drawText(rect.left(), int(py(v)) - lh // 2, gutter - 6, lh,
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                              self._format_value(float(v)))
-        for v, align in ((xmin, Qt.AlignmentFlag.AlignLeft), ((xmin + xmax) / 2, Qt.AlignmentFlag.AlignHCenter),
-                         (xmax, Qt.AlignmentFlag.AlignRight)):
+        x_ticks = [(xmin, Qt.AlignmentFlag.AlignLeft), ((xmin + xmax) / 2, Qt.AlignmentFlag.AlignHCenter),
+                   (xmax, Qt.AlignmentFlag.AlignRight)]
+        tick_w = max(fm.horizontalAdvance(self._format_value(float(v))) for v, _ in x_ticks)
+        if tick_w * 3 + 16 > plot.width():
+            del x_ticks[1]  # three would run into each other
+        for v, align in x_ticks:
             x = int(px(v))
-            box_x = {Qt.AlignmentFlag.AlignLeft: x, Qt.AlignmentFlag.AlignRight: x - 80}.get(align, x - 40)
-            painter.drawText(box_x, plot.bottom() + 4, 80, 16, align | Qt.AlignmentFlag.AlignVCenter,
+            box_x = {Qt.AlignmentFlag.AlignLeft: x, Qt.AlignmentFlag.AlignRight: x - tick_w}.get(align, x - tick_w // 2)
+            painter.drawText(box_x, plot.bottom() + 4, tick_w, lh, align | Qt.AlignmentFlag.AlignVCenter,
                              self._format_value(float(v)))
 
         base = self._color_at(0, 1)
@@ -412,31 +597,40 @@ class ChartWidget(QFrame):
             self._add_hit_region(
                 kind="line",
                 rect=QRect(x - 6, y - 6, 12, 12),
-                label=str(p.get("label", QCoreApplication.translate("ChartWidget", "pt {number}").format(number=i + 1))),
-                value=f"x {self._format_value(p['x'])}, y {self._format_value(p['y'])}",
+                label=str(
+                    p.get("label", QCoreApplication.translate("ChartWidget", "pt {number}").format(number=i + 1))
+                ),
+                value=f"{x_name} {self._format_value(p['x'])}; {y_name} {self._format_value(p['y'])}",
                 anchor=QPoint(x, y),
             )
 
-    def _draw_sankey(self, painter, rect):
-        links = [d for d in self.data[:60] if isinstance(d, dict)
-                 and isinstance(d.get("value"), (int, float)) and d["value"] > 0
-                 and "source" in d and "target" in d and str(d["source"]) != str(d["target"])]
-        if not links:
-            self._draw_empty(painter, rect)
-            return
-        links = [{"source": str(d["source"]), "target": str(d["target"]), "value": d["value"]} for d in links]
+    def _draw_sankey(self, painter, rect, rows):
+        links = [{"source": str(d["source"]), "target": str(d["target"]), "value": d["value"]} for d in rows]
         nodes = list(dict.fromkeys(n for d in links for n in (d["source"], d["target"])))
 
         # Column = longest path from a root; capped passes so cycles can't spin forever.
         depth = dict.fromkeys(nodes, 0)
-        for _ in range(len(nodes)):
+        looped = any(d["source"] == d["target"] for d in links)
+        for _ in range(len(nodes) + 1):
             changed = False
             for d in links:
-                if depth[d["target"]] <= depth[d["source"]]:
+                if not looped and depth[d["target"]] <= depth[d["source"]]:
                     depth[d["target"]] = depth[d["source"]] + 1
                     changed = True
             if not changed:
                 break
+        else:
+            looped = True
+        if looped:
+            # A from→to matrix (land cover A→B and B→A, unchanged A→A): the same name is a
+            # different node on each side, so sources go left and targets right.
+            links = [{"source": (0, d["source"]), "target": (1, d["target"]), "value": d["value"]} for d in links]
+            nodes = list(dict.fromkeys(n for d in links for n in (d["source"], d["target"])))
+            depth = {n: n[0] for n in nodes}
+
+        def name(node):
+            return node[1] if isinstance(node, tuple) else node
+
         n_cols = max(depth.values()) + 1
         inflow = dict.fromkeys(nodes, 0)
         outflow = dict.fromkeys(nodes, 0)
@@ -471,7 +665,7 @@ class ChartWidget(QFrame):
             cursor[links[i]["target"]] += links[i]["value"] * k
 
         active = self._active_index()
-        node_color = {n: self._color_at(j, len(nodes)) for j, n in enumerate(nodes)}
+        node_color = {n: self._color_at(j, len(nodes), categorical=True) for j, n in enumerate(nodes)}
         for i, d in enumerate(links):
             x0 = node_rect[d["source"]].right()
             x1 = node_rect[d["target"]].left()
@@ -488,7 +682,7 @@ class ChartWidget(QFrame):
             self._add_hit_region(
                 kind="path",
                 path=path,
-                label=f"{d['source']} → {d['target']}",
+                label=f"{name(d['source'])} → {name(d['target'])}",
                 value=d["value"],
                 percent=d["value"] / outflow[d["source"]] * 100,
                 anchor=path.pointAtPercent(0.5).toPoint(),
@@ -497,63 +691,72 @@ class ChartWidget(QFrame):
         font = _font(8)
         fm = QFontMetrics(font)
         painter.setFont(font)
-        label_w = max(20, int(x_step - node_w - 12))
-        for n in nodes:
-            r = node_rect[n]
-            idx = len(self._hit_regions)
-            color = node_color[n].lighter(140) if idx == active else node_color[n]
-            painter.fillRect(r, color)
-            last = depth[n] == n_cols - 1
-            lbl = fm.elidedText(n, Qt.TextElideMode.ElideRight, label_w)
-            painter.setPen(QColor(_TEXT_2))
-            if last:
-                text_rect = QRectF(r.left() - 6 - label_w, r.center().y() - 8, label_w, 16)
-                align = Qt.AlignmentFlag.AlignRight
-            else:
-                text_rect = QRectF(r.right() + 6, r.center().y() - 8, label_w, 16)
-                align = Qt.AlignmentFlag.AlignLeft
-            painter.drawText(text_rect, align | Qt.AlignmentFlag.AlignVCenter, lbl)
-            self._add_hit_region(
-                kind="bar",
-                rect=r.toRect(),
-                label=n,
-                value=size[n],
-                anchor=QPoint(int(r.right()), int(r.top())),
-            )
+        lh = fm.height()
+        gap_w = x_step - node_w
+        for c, col in enumerate(columns):
+            # The last column labels leftwards into the gap its neighbour labels rightwards into: half each.
+            label_w = max(20, int(gap_w - 12 if c < n_cols - 2 else gap_w / 2 - 8))
+            label_bottom = rect.top() - lh
+            for n in col:
+                r = node_rect[n]
+                idx = len(self._hit_regions)
+                color = node_color[n].lighter(140) if idx == active else node_color[n]
+                painter.fillRect(r, color)
+                self._add_hit_region(
+                    kind="bar",
+                    rect=r.toRect(),
+                    label=name(n),
+                    value=size[n],
+                    anchor=QPoint(int(r.right()), int(r.top())),
+                )
+                text_top = r.center().y() - lh / 2
+                if text_top < label_bottom:
+                    continue  # would print over the label above; the tooltip still names the node
+                label_bottom = text_top + lh
+                lbl = fm.elidedText(name(n), Qt.TextElideMode.ElideRight, label_w)
+                painter.setPen(QColor(_TEXT))
+                if c == n_cols - 1:
+                    text_rect = QRectF(r.left() - 6 - label_w, text_top, label_w, lh)
+                    align = Qt.AlignmentFlag.AlignRight
+                else:
+                    text_rect = QRectF(r.right() + 6, text_top, label_w, lh)
+                    align = Qt.AlignmentFlag.AlignLeft
+                painter.drawText(text_rect, align | Qt.AlignmentFlag.AlignVCenter, lbl)
 
-    def _draw_line(self, painter, rect):
-        if len(self.data) < 2:
-            return
-        pts = [d for d in self.data[:20] if isinstance(
-            d, dict) and "value" in d and isinstance(d.get("value"), (int, float))]
-        if len(pts) < 2:
-            return
-        max_val = max((p["value"] for p in pts), default=1) or 1
-
-        bottom = rect.bottom() - 4
-        chart_h = rect.height() - 8
+    def _draw_line(self, painter, rect, pts):
+        font = _font(8)
+        fm = QFontMetrics(font)
+        painter.setFont(font)
+        lh = fm.height()
+        values = [p["value"] for p in pts]
+        lo, hi = min(0, min(values)), max(0, max(values))
+        span = (hi - lo) or 1
+        top = rect.top() + 6
+        bottom = rect.bottom() - lh - 6
+        left = self._draw_y_axis(painter, rect, top, bottom, lo, hi, fm)
+        right = rect.right() - 6
+        zero_y = int(bottom - (0 - lo) / span * (bottom - top))
 
         painter.setPen(QPen(QColor(_BORDER), 1))
-        painter.drawLine(rect.left(), bottom, rect.right(), bottom)
-        painter.drawLine(rect.left(), rect.top(), rect.left(), bottom)
+        painter.drawLine(left, zero_y, right, zero_y)
+        painter.drawLine(left, top, left, bottom)
 
-        x_step = rect.width() / max(len(pts) - 1, 1)
-        line_color = self._color_at(0, len(pts))
-
+        n = len(pts)
+        line_color = self._color_at(0, n)
         coords = []
         for i, item in enumerate(pts):
-            x = int(rect.left() + i * x_step)
-            y = int(bottom - (item["value"] / max_val) * chart_h)
-            coords.append((x, y))
+            # A lone point sits mid-plot instead of leaving the card blank.
+            x = int(left + i * (right - left) / (n - 1)) if n > 1 else (left + right) // 2
+            coords.append((x, int(bottom - (item["value"] - lo) / span * (bottom - top))))
 
-        # Fill area under line
-        if len(coords) >= 2:
+        # Fill area between the line and zero
+        if n >= 2:
             fill_color = QColor(line_color)
             fill_color.setAlpha(40)
-            poly_pts = [QPoint(coords[0][0], bottom)]
+            poly_pts = [QPoint(coords[0][0], zero_y)]
             for x, y in coords:
                 poly_pts.append(QPoint(x, y))
-            poly_pts.append(QPoint(coords[-1][0], bottom))
+            poly_pts.append(QPoint(coords[-1][0], zero_y))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(fill_color))
             painter.drawPolygon(QPolygon(poly_pts))
@@ -561,7 +764,7 @@ class ChartWidget(QFrame):
         pen = QPen(line_color, 2)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for i in range(1, len(coords)):
+        for i in range(1, n):
             painter.drawLine(
                 coords[i - 1][0], coords[i - 1][1],
                 coords[i][0], coords[i][1]
@@ -570,7 +773,7 @@ class ChartWidget(QFrame):
         # Draw points and record hit regions. The hit region is a generous
         # 12px circle around each point so users don't have to be pixel-
         # perfect.
-        active = self._pinned_index if self._pinned_index >= 0 else self._hover_index
+        active = self._active_index()
         painter.setBrush(QBrush(line_color))
         for i, ((x, y), item) in enumerate(zip(coords, pts)):
             r = 5 if i == active else 3
@@ -579,55 +782,82 @@ class ChartWidget(QFrame):
             self._add_hit_region(
                 kind="line",
                 rect=hit,
-                label=str(item.get("label", QCoreApplication.translate("ChartWidget", "pt {number}").format(number=i + 1))),
+                label=str(
+                    item.get("label", QCoreApplication.translate("ChartWidget", "pt {number}").format(number=i + 1))
+                ),
                 raw_label=str(item.get("raw_label", "")),
                 value=item["value"],
                 anchor=QPoint(x, y),
             )
 
-        # Last value label at rightmost point
-        if coords:
-            last_x, last_y = coords[-1]
-            value = pts[-1]["value"]
-            last_val = localize_decimal(str(value)) if isinstance(value, float) else str(value)
-            font = _font(8)
-            painter.setFont(font)
-            painter.setPen(QColor(_TEXT_2))
-            painter.drawText(last_x - 20, last_y - 14, 40, 12, Qt.AlignmentFlag.AlignCenter, last_val)
+        # First / middle / last category under the axis.
+        shown = sorted({0, n // 2, n - 1})
+        label_w = max(12, int((right - left) / len(shown)) - 6)
+        painter.setPen(QColor(_TEXT_3))
+        for i in shown:
+            lbl = fm.elidedText(str(pts[i].get("label", "")), Qt.TextElideMode.ElideRight, label_w)
+            x = coords[i][0]
+            if i == 0 and n > 1:
+                box_x, align = x, Qt.AlignmentFlag.AlignLeft
+            elif i == n - 1 and n > 1:
+                box_x, align = x - label_w, Qt.AlignmentFlag.AlignRight
+            else:
+                box_x, align = x - label_w // 2, Qt.AlignmentFlag.AlignHCenter
+            painter.drawText(box_x, rect.bottom() - lh, label_w, lh, align | Qt.AlignmentFlag.AlignVCenter, lbl)
 
-    def _draw_pie(self, painter, rect):
-        items = [d for d in self.data[:7] if isinstance(
-            d, dict) and "value" in d and isinstance(d.get("value"), (int, float))]
-        if not items:
-            self._draw_empty(painter, rect)
-            return
-        total = sum(item["value"] for item in items) or 1
+    def _draw_pie(self, painter, rect, items):
+        total = sum(item["value"] for item in items)
+        # Percentages are shares of ALL rows; what does not get its own slice is folded into "Other".
+        slices = [
+            (str(d.get("label", "")), str(d.get("raw_label", "")), d["value"], None) for d in items[:_PIE_SLICES]
+        ]
+        if len(items) > _PIE_SLICES:
+            rest = items[_PIE_SLICES - 1:]
+            slices[_PIE_SLICES - 1:] = [(
+                QCoreApplication.translate("ChartWidget", "Other ({count})").format(count=len(rest)), "",
+                sum(d["value"] for d in rest), QColor(_TEXT_3),
+            )]
 
-        legend_w = 100
-        pie_rect = rect.adjusted(0, 0, -legend_w - 8, 0)
+        font = _font(8)
+        fm = QFontMetrics(font)
+        painter.setFont(font)
+        row_h = fs(18)
+        percents = [localize_decimal(f"{value / total * 100:.1f}") + "%" for _, _, value, _ in slices]
+        pct_w = max(fm.horizontalAdvance(p) for p in percents) + 8
+        if self._legend_below():
+            legend = QRect(rect.left(), rect.bottom() - row_h * len(slices), rect.width(), row_h * len(slices))
+            pie_rect = rect.adjusted(0, 0, 0, -legend.height() - 8)
+        else:
+            legend_w = min(
+                max(fm.horizontalAdvance(label) for label, _, _, _ in slices) + 16 + pct_w, int(rect.width() * 0.45)
+            )
+            legend = QRect(rect.right() - legend_w, rect.top() + 8, legend_w, rect.height() - 8)
+            pie_rect = rect.adjusted(0, 0, -legend_w - 8, 0)
 
         cx = pie_rect.left() + pie_rect.width() // 2
         cy = pie_rect.top() + pie_rect.height() // 2
         r = min(pie_rect.width(), pie_rect.height()) // 2 - 4
         hole_r = int(r * 0.4)
 
-        active = self._pinned_index if self._pinned_index >= 0 else self._hover_index
+        active = self._active_index()
 
         from math import cos, sin, radians
         start = 0
-        for i, item in enumerate(items):
-            span = int((item["value"] / total) * 360 * 16)
-            color = self._color_at(i, len(items))
+        colors = []
+        for i, (label, raw_label, value, fixed_color) in enumerate(slices):
+            # The last slice closes the circle exactly; rounding each span would leave a sliver.
+            span = 360 * 16 - start if i == len(slices) - 1 else int((value / total) * 360 * 16)
+            color = fixed_color or self._color_at(i, len(slices), categorical=True)
             if i == active:
                 color = color.lighter(140)
+            colors.append(color)
             painter.setBrush(QBrush(color))
-            painter.setPen(QPen(QColor(_INPUT_BG), 2))
+            painter.setPen(QPen(QColor(_SURFACE), 2))
             painter.drawPie(cx - r, cy - r, r * 2, r * 2, start, span)
 
             mid_angle = (start + span / 2) / 16.0  # back to degrees
             mx = int(cx + (r * 0.7) * cos(radians(mid_angle)))
             my = int(cy - (r * 0.7) * sin(radians(mid_angle)))
-            pct = (item["value"] / total) * 100
             self._add_hit_region(
                 kind="pie",
                 rect=QRect(cx - r, cy - r, r * 2, r * 2),
@@ -636,52 +866,47 @@ class ChartWidget(QFrame):
                 hole_radius=hole_r,
                 start_deg=start / 16.0,
                 end_deg=(start + span) / 16.0,
-                label=str(item.get("label", "")),
-                raw_label=str(item.get("raw_label", "")),
-                value=item["value"],
-                percent=pct,
+                label=label,
+                raw_label=raw_label,
+                value=value,
+                percent=(value / total) * 100,
                 anchor=QPoint(mx, my),
             )
 
             start += span
 
         # Donut hole
-        painter.setBrush(QBrush(QColor(_INPUT_BG)))
+        painter.setBrush(QBrush(QColor(_SURFACE)))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(cx - hole_r, cy - hole_r, hole_r * 2, hole_r * 2)
 
-        # Center label: total count or single label
+        # Center label: category count or single label, when it fits the hole
         if len(items) > 1:
-            center_text = QCoreApplication.translate("ChartWidget", "%n cat", None, len(items))
+            center_text = QCoreApplication.translate("ChartWidget", "%n categories", None, len(items))
         else:
-            center_text = str(items[0].get("label", "")) if items else ""
-        if center_text:
-            font = _font(8)
-            painter.setFont(font)
+            center_text = fm.elidedText(slices[0][0], Qt.TextElideMode.ElideRight, hole_r * 2 - 4)
+        if center_text and fm.horizontalAdvance(center_text) <= hole_r * 2 - 4:
             painter.setPen(QColor(_TEXT_2))
             painter.drawText(
                 cx - hole_r, cy - hole_r, hole_r * 2, hole_r * 2,
                 Qt.AlignmentFlag.AlignCenter, center_text
             )
 
-        font = _font(8)
-        painter.setFont(font)
-        lx = rect.right() - legend_w + 4
-        ly = rect.top() + 8
-        for i, item in enumerate(items):
-            if i >= 6:
-                break
-            color = self._color_at(i, len(items))
-            if i == active:
-                color = color.lighter(140)
-            painter.fillRect(lx, ly + i * 18, 10, 10, color)
+        # Legend: swatch, name, share.
+        for i, (label, _, _, _) in enumerate(slices):
+            top = legend.top() + i * row_h
+            painter.fillRect(legend.left(), top + (row_h - 10) // 2, 10, 10, colors[i])
             painter.setPen(QColor(_TEXT_2))
-            lbl = QFontMetrics(font).elidedText(
-                str(item.get("label", "")),
-                Qt.TextElideMode.ElideRight,
-                max(20, legend_w - 18),
+            painter.drawText(
+                legend.left() + 14, top, legend.width() - 14 - pct_w, row_h,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                fm.elidedText(label, Qt.TextElideMode.ElideRight, max(20, legend.width() - 14 - pct_w)),
             )
-            painter.drawText(lx + 14, ly + i * 18 + 10, lbl)
+            painter.setPen(QColor(_TEXT_3))
+            painter.drawText(
+                legend.right() - pct_w, top, pct_w, row_h,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, percents[i],
+            )
 
     # ── Interaction ──────────────────────────────────────────────────────
 
@@ -712,7 +937,7 @@ class ChartWidget(QFrame):
         angle = (-degrees(atan2(dy, dx))) % 360
         start = region["start_deg"] % 360
         end = region["end_deg"] % 360
-        if start <= end:
+        if start <= end and region["end_deg"] - region["start_deg"] < 360:
             return start <= angle <= end
         return angle >= start or angle <= end
 
@@ -735,14 +960,49 @@ class ChartWidget(QFrame):
             else:
                 self._pinned_index = -1
             self.update()
-        elif event.button() == Qt.MouseButton.RightButton:
-            # Copy the underlying data as TSV to the clipboard. Convenient
-            # for the user to drop into a spreadsheet or note.
-            items = [d for d in self.data if isinstance(d, dict)]
-            keys = list(dict.fromkeys(k for d in items for k in d))
-            if items:
-                rows = ["\t".join(keys)] + ["\t".join(str(d.get(k, "")) for k in keys) for d in items]
-                QGuiApplication.clipboard().setText("\n".join(rows))
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_qss())
+        copy = menu.addAction(QCoreApplication.translate("ChartWidget", "Copy data"))
+        save = menu.addAction(QCoreApplication.translate("ChartWidget", "Save chart (PNG)"))
+        chosen = menu.exec(event.globalPos())
+        if chosen is copy:
+            self._copy_data()
+        elif chosen is save:
+            self._save()
+
+    def _copy_data(self):
+        # Copy the underlying data as TSV to the clipboard. Convenient
+        # for the user to drop into a spreadsheet or note.
+        items = [d for d in self.data if isinstance(d, dict)]
+        keys = list(dict.fromkeys(k for d in items for k in d))
+        if items:
+            rows = ["\t".join(keys)] + ["\t".join(str(d.get(k, "")) for k in keys) for d in items]
+            QGuiApplication.clipboard().setText("\n".join(rows))
+
+    def keyPressEvent(self, event):
+        count = len(self._hit_regions)
+        forward = event.key() in (Qt.Key.Key_Right, Qt.Key.Key_Down)
+        if count and (forward or event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Up)):
+            if self._pinned_index < 0:
+                self._pinned_index = 0 if forward else count - 1
+            else:
+                self._pinned_index = (self._pinned_index + (1 if forward else -1)) % count
+            self.update()
+        elif event.key() == Qt.Key.Key_Escape and self._pinned_index != -1:
+            self._pinned_index = -1
+            self.update()
+        else:
+            super().keyPressEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
 
     def leaveEvent(self, event):
         if self._hover_index != -1:

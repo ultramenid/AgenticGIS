@@ -19,18 +19,19 @@ from qgis.PyQt.QtWidgets import (
 from .formatting import (
     humanize_tool_name, localize_decimal, summarize_tool_args, summarize_tool_result, split_md_tables,
 )
-from .downloadable import HoverDownloadButton, save_text, _safe_name
+from .downloadable import save_text, _safe_name
 from .message_bubble import (
+    SelectableLabel,
     _copy_to_clipboard,
-    _md_inline,
     _md_to_html,
     _show_code_context_menu,
-    _count_complete_fenced_blocks,
-    _count_complete_tables,
+    _soften,
 )
 
 from .theme import (
+    chevron_icon,
     fs,
+    menu_qss,
     mono_font,
     MONO_STACK,
     ui_font,
@@ -58,6 +59,78 @@ _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇"
 _STALL_HINT_SECONDS = 45
 
 
+_CURSOR_MARK = "\x03"
+# A streaming answer longer than this is split: finished paragraphs move into labels that are
+# laid out once, so the cost of a frame stays bounded however long the answer gets.
+_FREEZE_CHARS = 4000
+
+
+def _stream_markup(text: str, lead: bool = True) -> str:
+    """A partial answer rendered the way the finished one will look, so completion does not reflow it.
+
+    ``_CURSOR_MARK`` stands where the typing cursor goes. A ``` fence that is still open is shown
+    as plain code: its lines must not be read as headings, lists or emphasis.
+    """
+    head, fence, code = text.rpartition("```") if text.count("```") % 2 else (text, "", "")
+    if not fence:
+        return _md_to_html(head.rstrip("\n") + _CURSOR_MARK, lead)
+    code = code.split("\n", 1)[1] if "\n" in code else ""  # the first line is the language tag
+    block = (
+        f'<pre style="margin:8px 0; white-space:pre-wrap; font-family:{MONO_STACK}; font-size:{fs(12)}px;'
+        f' line-height:150%; color:{_TEXT_2};">{_soften(_html.escape(code))}{_CURSOR_MARK}</pre>'
+    )
+    return (_md_to_html(head, lead) if head.strip() else "") + block
+
+
+def _flash(btn: QPushButton, label: str, done: str) -> None:
+    """Confirm a copy or save on the button itself for a moment, then restore ``label``."""
+    btn.setMinimumWidth(btn.width())
+    btn.setText(done)
+
+    def _restore():
+        try:
+            btn.setText(label)
+        except RuntimeError:  # the button went away with its turn
+            pass
+
+    QTimer.singleShot(1200, _restore)
+
+
+class ElidedLabel(QLabel):
+    """Single-line plain-text label that ends in an ellipsis instead of being cut mid-word."""
+
+    def __init__(self, text: str = "", mode=Qt.TextElideMode.ElideRight, parent=None):
+        super().__init__(parent)
+        self._full = ""
+        self._mode = mode
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def text(self) -> str:
+        return self._full
+
+    def setText(self, text: str) -> None:
+        self._full = text or ""
+        self._elide()
+
+    def setStyleSheet(self, sheet: str) -> None:
+        # Bare declarations would also restyle this label's tooltip (grey text, transparent background).
+        super().setStyleSheet(sheet if "{" in sheet else f"QLabel {{ {sheet} }}")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        width = self.contentsRect().width()
+        shown = self.fontMetrics().elidedText(self._full, self._mode, width) if width > 0 else self._full
+        if shown != QLabel.text(self):
+            QLabel.setText(self, shown)
+            # Hovering a shortened label shows the rest; otherwise the row's own tooltip applies.
+            self.setToolTip(self._full if shown != self._full else "")
+
+
 class MarkdownTable(QTableWidget):
     """Read-only table for a finished answer: scrolls sideways when wider than the bubble."""
 
@@ -83,7 +156,7 @@ class MarkdownTable(QTableWidget):
         self.setShowGrid(False)
         self.setAlternatingRowColors(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
 
@@ -93,8 +166,10 @@ class MarkdownTable(QTableWidget):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setHighlightSections(False)
         header.setMaximumSectionSize(320)
-        self.resizeColumnsToContents()
-        header.setStretchLastSection(True)
+        # Polish before styling: inside a parent that has its own stylesheet (the answer bubble) Qt
+        # otherwise never applies the QHeaderView rules below.
+        self.ensurePolished()
+        header.ensurePolished()
 
         self.setStyleSheet(f"""
             QTableWidget {{
@@ -105,7 +180,7 @@ class MarkdownTable(QTableWidget):
             }}
             QTableWidget::item {{ padding:0 10px; border:none; }}
             QHeaderView::section {{
-                background:{_SURFACE_2}; color:{_TEXT}; font-weight:600;
+                background:{_SURFACE_2}; color:{_TEXT}; font-weight:600; font-size:{fs(12)}px;
                 padding:6px 10px; border:none; border-bottom:1px solid {_BORDER};
             }}
             QTableCornerButton::section {{ background:{_SURFACE_2}; border:none; }}
@@ -116,6 +191,10 @@ class MarkdownTable(QTableWidget):
             QScrollBar::add-line, QScrollBar::sub-line {{ width:0; height:0; }}
             QScrollBar::add-page, QScrollBar::sub-page {{ background:transparent; }}
         """)
+        # Size the columns only now: before the stylesheet there is no cell padding and the header
+        # font is larger, so the widths came out too small and most cells were elided.
+        self.resizeColumnsToContents()
+        header.setStretchLastSection(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         visible = min(self.rowCount(), self._MAX_VISIBLE_ROWS)
         # Reserve the scrollbar's strip so a wide table doesn't hide its last row.
@@ -143,9 +222,15 @@ class MarkdownTable(QTableWidget):
 
     def _show_menu(self, pos):
         menu = QMenu(self)
+        menu.setStyleSheet(menu_qss())
         if self.selectedItems():
-            menu.addAction(QCoreApplication.translate("AgentTurnBubble", "Copy selection"), lambda: _copy_to_clipboard(self._as_tsv(selected_only=True)))
-        menu.addAction(QCoreApplication.translate("AgentTurnBubble", "Copy table"), lambda: _copy_to_clipboard(self._as_tsv()))
+            menu.addAction(
+                QCoreApplication.translate("AgentTurnBubble", "Copy selection"),
+                lambda: _copy_to_clipboard(self._as_tsv(selected_only=True)),
+            )
+        menu.addAction(
+            QCoreApplication.translate("AgentTurnBubble", "Copy table"), lambda: _copy_to_clipboard(self._as_tsv())
+        )
         menu.exec(self.viewport().mapToGlobal(pos))
 
 
@@ -170,17 +255,16 @@ class ReasoningTicker(QWidget):
 
         self._prefix_lbl = QLabel(_SPINNER_FRAMES[0])
         self._prefix_lbl.setFont(mono)
-        self._prefix_lbl.setFixedWidth(18)
+        self._prefix_lbl.setFixedWidth(fs(18))
         self._prefix_lbl.setStyleSheet(f"color:{_TEXT_3}; background:transparent;")
         hbox.addWidget(self._prefix_lbl)
 
-        self._lbl = QLabel("")
+        self._lbl = ElidedLabel("", Qt.TextElideMode.ElideLeft)
         self._lbl.setFont(mono)
         self._lbl.setStyleSheet(
             f"color:{_TEXT_3}; background:transparent; font-style:italic;"
         )
-        self._lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        hbox.addWidget(self._lbl)
+        hbox.addWidget(self._lbl, 1)
 
         self._timer = QTimer(self)
         self._timer.setInterval(120)
@@ -223,7 +307,7 @@ class ReasoningTicker(QWidget):
             display = "…" + display[-self._MAX_CHARS:]
         display = display.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
         self._prefix_lbl.setText(_SPINNER_FRAMES[self._phase])
-        self._lbl.setText(_html.escape(display))
+        self._lbl.setText(display)
 
 
 class ToolCallRow(QFrame):
@@ -235,6 +319,7 @@ class ToolCallRow(QFrame):
     def __init__(self, tool_name: str, tool_input: dict, parent=None):
         super().__init__(parent)
         self._done = False
+        self._state = ""      # ok / error / cancelled / unknown once done
         self._bubble = None   # set by AgentTurnBubble.add_tool()
         self._result = ""
         self._input = tool_input
@@ -248,14 +333,18 @@ class ToolCallRow(QFrame):
         self.setObjectName("ToolRow")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(tool_name)
+        self.setAccessibleName(humanize_tool_name(tool_name))
+        # Tab reaches the row and Enter/Space toggles it; TabFocus leaves no focus ring behind after a mouse click.
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setStyleSheet(
-            f"QFrame#ToolRow {{ background:transparent; border:none; border-radius:8px; }}"
+            f"QFrame#ToolRow {{ background:transparent; border:1px solid transparent; border-radius:8px; }}"
             f"QFrame#ToolRow:hover {{ background:{_SURFACE}; }}"
+            f"QFrame#ToolRow:focus {{ border:1px solid {_BLUE}; }}"
         )
 
         self._outer = QVBoxLayout(self)
-        self._outer.setContentsMargins(8, 5, 8, 5)
+        self._outer.setContentsMargins(7, 4, 7, 4)
         self._outer.setSpacing(1)
 
         top = QHBoxLayout()
@@ -263,7 +352,7 @@ class ToolCallRow(QFrame):
         top.setSpacing(8)
         self._icon_lbl = QLabel(_SPINNER_FRAMES[0])
         self._icon_lbl.setFont(mono_font(12))
-        self._icon_lbl.setFixedWidth(14)
+        self._icon_lbl.setFixedWidth(fs(14))
         self._icon_lbl.setStyleSheet(f"color:{_BLUE}; background:transparent;")
         top.addWidget(self._icon_lbl)
 
@@ -273,11 +362,9 @@ class ToolCallRow(QFrame):
         name_lbl.setStyleSheet(f"color:{_TEXT}; background:transparent; font-size:{fs(12.5)}px;")
         top.addWidget(name_lbl)
 
-        self._arg_lbl = QLabel(summarize_tool_args(tool_input))
-        self._arg_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._arg_lbl = ElidedLabel(summarize_tool_args(tool_input))
         self._arg_lbl.setFont(mono_font(11))
         self._arg_lbl.setStyleSheet(f"color:{_TEXT_3}; background:transparent; font-size:{fs(11)}px;")
-        self._arg_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         top.addWidget(self._arg_lbl, 1)
 
         self._time_lbl = QLabel("")
@@ -285,21 +372,19 @@ class ToolCallRow(QFrame):
         self._time_lbl.setStyleSheet(f"color:{_TEXT_4}; background:transparent; font-size:{fs(11)}px;")
         top.addWidget(self._time_lbl)
 
-        self._chev_lbl = QLabel("›")
-        self._chev_lbl.setFont(ui_font(13))
-        self._chev_lbl.setFixedWidth(10)
-        self._chev_lbl.setStyleSheet(f"color:{_TEXT_4}; background:transparent; font-size:{fs(13)}px;")
+        self._chev_lbl = QLabel()
+        self._chev_lbl.setFixedWidth(fs(10) + 4)
+        self._chev_lbl.setStyleSheet("background:transparent;")
+        self._set_chevron()
         top.addWidget(self._chev_lbl)
         self._outer.addLayout(top)
 
         # Result summary line — indented under the name, filled on completion.
-        self._summary_lbl = QLabel(QCoreApplication.translate("AgentTurnBubble", "Running…"))
-        self._summary_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._summary_lbl = ElidedLabel(QCoreApplication.translate("AgentTurnBubble", "Running…"))
         self._summary_lbl.setFont(ui_font(11.5))
         self._summary_lbl.setStyleSheet(
-            f"color:{_TEXT_3}; background:transparent; font-size:{fs(11.5)}px; padding-left:19px;"
+            f"color:{_TEXT_3}; background:transparent; font-size:{fs(11.5)}px; padding-left:{fs(14) + 5}px;"
         )
-        self._summary_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._outer.addWidget(self._summary_lbl)
 
         self._timer = QTimer(self)
@@ -315,9 +400,11 @@ class ToolCallRow(QFrame):
             return
         self._result = result_str
         if is_cancelled:
-            summary = QCoreApplication.translate("AgentTurnBubble", "Cancelled")
+            summary = QCoreApplication.translate("AgentTurnBubble", "Stopped")
         else:
-            summary = summarize_tool_result(result_str, is_error) or QCoreApplication.translate("AgentTurnBubble", "Done")
+            summary = summarize_tool_result(result_str, is_error) or QCoreApplication.translate(
+                "AgentTurnBubble", "Done"
+            )
         self.mark_done("error" if is_error else "cancelled" if is_cancelled else "ok", summary)
 
     def mark_done(self, state: str = "ok", summary: str = "") -> None:
@@ -325,6 +412,7 @@ class ToolCallRow(QFrame):
         if self._done:
             return
         self._done = True
+        self._state = state
         self._timer.stop()
         glyph, color = {
             "ok": ("✓", _SUCCESS),
@@ -339,9 +427,16 @@ class ToolCallRow(QFrame):
             self._summary_lbl.setText(summary)
             self._summary_lbl.setStyleSheet(
                 f"color:{_DANGER if state == 'error' else _TEXT_3}; background:transparent;"
-                f" font-size:{fs(11.5)}px; padding-left:19px;"
+                f" font-size:{fs(11.5)}px; padding-left:{fs(14) + 5}px;"
             )
             self._summary_lbl.setVisible(bool(summary))
+            if self._details is not None:
+                # Opened while the tool was still running: rebuild so the Result section appears.
+                self._outer.removeWidget(self._details)
+                self._details.deleteLater()
+                self._details = None
+                if self._expanded:
+                    self._build_details()
         except RuntimeError:
             pass
         self._relayout()
@@ -364,15 +459,30 @@ class ToolCallRow(QFrame):
 
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        # Only the header toggles; a click on the open details (captions, padding) must not close them.
+        if self._expanded and self._details is not None and self._details.geometry().contains(event.pos()):
+            return
+        self._toggle_details()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             self._toggle_details()
+            return
+        super().keyPressEvent(event)
+
+    def _set_chevron(self) -> None:
+        size = fs(10)
+        icon = chevron_icon(_TEXT_3, size, "down" if self._expanded else "right")
+        self._chev_lbl.setPixmap(icon.pixmap(size + 4, size))
 
     def _toggle_details(self) -> None:
         self._expanded = not self._expanded
         if self._expanded and self._details is None:
             self._build_details()
         try:
-            self._chev_lbl.setText("⌄" if self._expanded else "›")
+            self._set_chevron()
             self._details.setVisible(self._expanded)
         except (RuntimeError, AttributeError):
             pass
@@ -392,6 +502,8 @@ class ToolCallRow(QFrame):
             text = json.dumps(json.loads(text), indent=2, ensure_ascii=False, default=str)
         except (TypeError, ValueError):
             pass
+        # Show JSON-escaped newlines (tracebacks, stdout) as real lines; "\\n" in a Windows path stays as is.
+        text = re.sub(r"(?<!\\)((?:\\\\)*)\\n", lambda m: m.group(1) + "\n", text)
         # ponytail: long outputs are clipped for the label; Copy gives the full text.
         return text if len(text) <= 6000 else text[:6000] + "\n…"
 
@@ -401,7 +513,7 @@ class ToolCallRow(QFrame):
         panel.setCursor(Qt.CursorShape.ArrowCursor)
         panel.setStyleSheet(
             f"QFrame#ToolDetails {{ background:{_CANVAS}; border:1px solid {_BORDER};"
-            f" border-radius:8px; }}"
+            f" border-radius:8px; margin-top:4px; }}"
         )
         col = QVBoxLayout(panel)
         col.setContentsMargins(10, 8, 10, 8)
@@ -413,23 +525,32 @@ class ToolCallRow(QFrame):
             head = QLabel(label_text.upper())
             head.setFont(ui_font(10, QFont.Weight.DemiBold))
             head.setStyleSheet(
-                f"color:{_TEXT_4}; background:transparent; font-size:{fs(10)}px; letter-spacing:0.5px;"
+                f"color:{_TEXT_4}; background:transparent; font-size:{fs(10)}px;"
             )
             head_row.addWidget(head)
             head_row.addStretch()
             if body_text:
                 btn = QPushButton(QCoreApplication.translate("AgentTurnBubble", "Copy"))
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                 btn.setFlat(True)
                 btn.setStyleSheet(
                     f"QPushButton {{ color:{_TEXT_3}; background:transparent;"
                     f" border:none; padding:0 2px; font-size:{fs(11)}px; }}"
-                    f"QPushButton:hover {{ color:{_TEXT}; }}"
+                    f"QPushButton:hover, QPushButton:focus {{ color:{_TEXT}; }}"
+                    f"QPushButton:focus {{ text-decoration:underline; }}"
                 )
-                btn.clicked.connect(lambda _checked=False, t=body_text: _copy_to_clipboard(t))
+                btn.clicked.connect(
+                    lambda _checked=False, t=body_text, b=btn, label=btn.text(): (
+                        _copy_to_clipboard(t),
+                        _flash(b, label, QCoreApplication.translate("AgentTurnBubble", "Copied")),
+                    )
+                )
                 head_row.addWidget(btn)
             col.addLayout(head_row)
-            body = QLabel(self._pretty(body_text) if body_text else QCoreApplication.translate("AgentTurnBubble", "(none)"))
+            body = QLabel(
+                self._pretty(body_text) if body_text else QCoreApplication.translate("AgentTurnBubble", "(none)")
+            )
             body.setFont(mono_font(11))
             body.setWordWrap(True)
             body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -441,7 +562,6 @@ class ToolCallRow(QFrame):
         if self._done:
             _section(QCoreApplication.translate("AgentTurnBubble", "Result"), self._result)
         self._details = panel
-        self._outer.addSpacing(4)
         self._outer.addWidget(panel)
 
 
@@ -466,26 +586,18 @@ class AgentTurnBubble(QFrame):
         # streamed frame must full-replace instead of appending.
         self._stream_doc_dirty = False
         self._done = False
-        # Auto-format: switch to full _md_to_html once a complete fenced block/table appears.
-        self._auto_format = False
-        # Incremental auto-format cache: full re-parse only when a new
-        # fence/table marker arrives, not on every streamed frame.
-        self._fmt_sig = None
-        self._fmt_base_len = 0
-        self._fmt_base_html = ""
         self._geo_timer = QTimer(self)
         self._geo_timer.setInterval(50)
         self._geo_timer.setSingleShot(True)
         self._geo_timer.timeout.connect(self._refresh_text_geometry)
-        # Debounce timer for expensive _md_to_html re-parses during streaming.
-        # Re-parsing the whole accumulated text on every frame is O(n) and
-        # blocks the main thread. We only re-parse when fence/table markers
-        # change, AND at least 80ms have passed since the last re-parse.
+        # Streaming renders the whole answer each frame. Once that gets slow (many code blocks)
+        # this timer spaces the renders out so they cannot hog the main thread.
+        self._render_ms = 0
         self._fmt_debounce_timer = QTimer(self)
-        self._fmt_debounce_timer.setInterval(80)
         self._fmt_debounce_timer.setSingleShot(True)
-        self._fmt_debounce_timer.timeout.connect(self._do_fmt_reparse)
-        self._fmt_pending_text = None
+        self._fmt_debounce_timer.timeout.connect(self._render_stream)
+        self._frozen: list = []   # labels holding the finished head of a long streaming answer
+        self._frozen_len = 0      # characters of the stream text they cover
 
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
@@ -501,7 +613,6 @@ class AgentTurnBubble(QFrame):
         self._tools_area = QWidget(self)
         self._tools_area.setVisible(False)
         self._tools_area.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._tools_area.setStyleSheet("background:transparent;")
         self._tools_layout = QVBoxLayout(self._tools_area)
         self._tools_layout.setContentsMargins(0, 0, 0, 6)
         self._tools_layout.setSpacing(1)
@@ -511,7 +622,6 @@ class AgentTurnBubble(QFrame):
         self._files_area = QWidget(self)
         self._files_area.setVisible(False)
         self._files_area.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._files_area.setStyleSheet("background:transparent;")
         self._files_layout = QVBoxLayout(self._files_area)
         self._files_layout.setContentsMargins(2, 6, 2, 8)
         self._files_layout.setSpacing(6)
@@ -526,6 +636,7 @@ class AgentTurnBubble(QFrame):
         self._answer = QFrame(self)
         self._answer.setObjectName("AnswerBubble")
         self._answer_layout = QVBoxLayout(self._answer)
+        self._answer_layout.setSpacing(8)  # same gap as between paragraphs, on every platform style
         self._answer_layout.addWidget(self.text_lbl)
         self._set_bubble(True)
         self._answer.setVisible(False)
@@ -536,7 +647,6 @@ class AgentTurnBubble(QFrame):
         self._visuals_area = QWidget(self)
         self._visuals_area.setVisible(False)
         self._visuals_area.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._visuals_area.setStyleSheet("background:transparent;")
         self._visuals_layout = QVBoxLayout(self._visuals_area)
         self._visuals_layout.setContentsMargins(2, 6, 2, 4)
         self._visuals_layout.setSpacing(6)
@@ -546,16 +656,15 @@ class AgentTurnBubble(QFrame):
         self._progress_timer.setInterval(180)
         self._progress_timer.timeout.connect(self._render_progress_text)
 
-        # Hover-to-download: save the agent's answer text as Markdown.
-        HoverDownloadButton(self, self._save_text, tooltip=QCoreApplication.translate("AgentTurnBubble", "Save response (.md)"))
-
     # ── Core public API ───────────────────────────────────────────────────
 
-    def _save_text(self) -> None:
+    def _save_text(self, btn=None, label: str = "") -> None:
         text = self._stream_text or ""
         if not text.strip():
             return
-        save_text(self, text, _safe_name(text.split("\n", 1)[0], "response", ".md"))
+        path = save_text(self, text, _safe_name(text.split("\n", 1)[0], "response", ".md"))
+        if path and btn is not None:
+            _flash(btn, label, QCoreApplication.translate("AgentTurnBubble", "Saved"))
 
     def _effective_width(self) -> int:
         """Return the actual usable width for layout calculations."""
@@ -577,14 +686,14 @@ class AgentTurnBubble(QFrame):
         target_w = self._effective_width()
         margins = self._outer.contentsMargins()
         label_w = max(50, target_w - margins.left() - margins.right() - self._text_inset()[0])
-        for w in [self.text_lbl, *self._segments]:
+        for w in [self.text_lbl, *self._frozen, *self._segments]:
             if w.maximumWidth() != label_w or w.minimumWidth() != label_w:
                 w.setFixedWidth(label_w)
             w.updateGeometry()
         self.updateGeometry()
 
     def _new_text_label(self) -> QLabel:
-        lbl = QLabel("")
+        lbl = SelectableLabel("")
         lbl.setWordWrap(True)
         lbl.setMinimumWidth(0)
         lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
@@ -600,11 +709,12 @@ class AgentTurnBubble(QFrame):
         font = QFont()
         font.setPixelSize(fs(13))
         lbl.setFont(font)
-        lbl.setStyleSheet(f"""
+        # A selector keeps these declarations off the label's tooltip (the link target shown on hover).
+        lbl.setStyleSheet(f"""QLabel {{
             color:{_TEXT}; background:transparent; border:none;
             font-family:{sans_family()};
-            font-size:{fs(13)}px; line-height:1.6;
-        """)
+            font-size:{fs(13)}px;
+        }}""")
         return lbl
 
     def _set_bubble(self, on: bool) -> None:
@@ -619,12 +729,16 @@ class AgentTurnBubble(QFrame):
             "QFrame#AnswerBubble { background:transparent; border:none; }"
         )
 
-    def _set_text(self, html: str, bubble: bool = True) -> None:
+    def _set_text(self, html: str, bubble: bool = True, keep_frozen: bool = False) -> None:
         self._final_text = None
-        for w in self._segments:
+        stale = self._segments if keep_frozen else self._segments + self._frozen
+        for w in stale:
             self._answer_layout.removeWidget(w)
             w.deleteLater()
         self._segments = []
+        if not keep_frozen:
+            self._frozen = []
+            self._frozen_len = 0
         self.text_lbl.setText(html)
         self.text_lbl.setVisible(True)
         self._set_bubble(bubble)
@@ -644,7 +758,7 @@ class AgentTurnBubble(QFrame):
                     w = MarkdownTable(value, self._answer)
                 else:
                     w = self._new_text_label()
-                    w.setText(_md_to_html(value))
+                    w.setText(_md_to_html(value, lead=False))
                 self._answer_layout.addWidget(w)
                 self._segments.append(w)
             self._answer.setVisible(True)
@@ -699,93 +813,11 @@ class AgentTurnBubble(QFrame):
         if self._ticker.isVisible():
             self._ticker.hide_ticker()
         self._stream_text = text
-        cursor = f'<span style="color:{_TEXT_3};font-weight:300;">|</span>'
-
-        # Auto-promote: once we see a complete fenced block or table, switch to
-        # full markdown rendering so syntax highlighting and tables appear live.
-        # Cheap substring checks gate the regex scans — they would otherwise
-        # walk the whole accumulated answer on every streamed frame.
-        if not self._auto_format:
-            maybe_fence = text.count("```") >= 2
-            maybe_table = "\n|" in text or text.startswith("|")
-            if (maybe_fence and _count_complete_fenced_blocks(text) > 0) or (
-                maybe_table and _count_complete_tables(text) > 0
-            ):
-                self._auto_format = True
-
-        if self._auto_format:
-            # Debounced incremental render: full _md_to_html re-parse is O(n)
-            # and blocks the main thread. We only re-parse when fence/table
-            # markers change, AND only after 200ms of inactivity (so bursts of
-            # deltas don't queue expensive re-parses). Between re-parses,
-            # append inline-rendered deltas to the cached base.
-            sig = (text.count("```"), text.count("\n|"))
-            need_reparse = (
-                sig != self._fmt_sig
-                or len(text) < self._fmt_base_len
-                or not self._fmt_base_html
-            )
-            if need_reparse:
-                self._fmt_sig = sig
-                self._fmt_pending_text = text
-                # Restart the debounce timer; actual re-parse happens when
-                # text has been stable for 200ms.
-                if self._fmt_debounce_timer.isActive():
-                    self._fmt_debounce_timer.stop()
-                self._fmt_debounce_timer.start()
-                # Immediate render: use the OLD cached base + inline tail of
-                # everything since the last base length, so the user sees
-                # progress right away even though the expensive re-parse is
-                # deferred.
-                tail = text[self._fmt_base_len:] if len(text) > self._fmt_base_len else text
-                base = self._fmt_base_html or ""
-                if base.endswith("</div>"):
-                    body = base[:-len("</div>")] + _md_inline(tail) + "</div>"
-                else:
-                    body = base + _md_inline(tail) if tail else base
-            else:
-                # No new markers — use cached base + inline tail.
-                tail = text[self._fmt_base_len:]
-                base = self._fmt_base_html
-                if tail and base.endswith("</div>"):
-                    body = base[:-len("</div>")] + _md_inline(tail) + "</div>"
-                elif tail:
-                    body = base + _md_inline(tail)
-                else:
-                    body = base
-            self._last_stream_text = text
-            self._last_stream_html = body
-            self._stream_html = body
-            self._set_text(body + cursor)
-            self._stream_doc_dirty = False
-            if not self._geo_timer.isActive():
-                self._geo_timer.start()
-            return
-
-        # Fast delta-only path: append into the view's persistent document —
-        # O(delta) per frame. Full replaces are reserved for resets and for
-        # frames where the document content is not the accumulated stream.
-        rewound = len(self._last_stream_text) > len(text)
-        if rewound:
-            self._last_stream_text = ""
-            self._last_stream_html = ""
-            delta = text
-        else:
-            delta = text[len(self._last_stream_text):]
         self._last_stream_text = text
-
-        if delta:
-            html_delta = _md_inline(delta)
-            self._last_stream_html += html_delta
-            self._stream_html = self._last_stream_html
-        if rewound or self._stream_doc_dirty or not delta:
-            self._set_text(self._last_stream_html + cursor)
-            self._stream_doc_dirty = False
-        else:
-            self._set_text(self._last_stream_html + cursor)
-
-        if not self._geo_timer.isActive():
-            self._geo_timer.start()
+        if self._render_ms < 4:
+            self._render_stream()
+        elif not self._fmt_debounce_timer.isActive():
+            self._fmt_debounce_timer.start(max(80, self._render_ms * 4))
 
     def set_progress_text(self, text: str) -> None:
         clean = (text or "").strip()
@@ -794,7 +826,8 @@ class AgentTurnBubble(QFrame):
             return
         if self._ticker.isVisible():
             self._ticker.hide_ticker()
-        label = clean.rstrip(".")
+        self._fmt_debounce_timer.stop()  # a pending answer render must not replace the progress line
+        label = clean.rstrip(".…")  # the animated dots are added in _render_progress_text
         if label != self._progress_text or not self._progress_elapsed.isValid():
             self._progress_elapsed.start()
         self._progress_text = label
@@ -811,7 +844,6 @@ class AgentTurnBubble(QFrame):
         self._stream_html = _md_to_html(text) if text else ""
         self._last_stream_text = ""
         self._last_stream_html = ""
-        self._auto_format = False
         self._reset_format_cache()
         self._done = True
         self._stream_doc_dirty = True
@@ -824,11 +856,12 @@ class AgentTurnBubble(QFrame):
         self._ticker.hide_ticker()
         self._last_stream_text = ""
         self._last_stream_html = ""
-        self._auto_format = False
         self._reset_format_cache()
         self._done = True
         self._stream_doc_dirty = True
-        if self._final_text is None or self._final_text != self._stream_text:
+        if self._frozen:
+            self._set_final(self._stream_text)  # _stream_html holds only the live tail
+        elif self._final_text is None or self._final_text != self._stream_text:
             self._set_text(self._stream_html)
         self._refresh_text_geometry()
         for row in self._tool_rows:
@@ -844,7 +877,6 @@ class AgentTurnBubble(QFrame):
         """
         self._stop_progress()
         self._ticker.hide_ticker()
-        self._auto_format = False
         self._reset_format_cache()
         self._done = True
         self._stream_doc_dirty = True
@@ -855,6 +887,9 @@ class AgentTurnBubble(QFrame):
             self._set_final(self._stream_text)
         self._refresh_text_geometry()
         for row in self._tool_rows:
+            if row._state == "unknown":
+                # finalize() ran first (the dock finalizes before marking the stop): still say "Stopped".
+                row._done = False
             row.mark_done("cancelled", QCoreApplication.translate("AgentTurnBubble", "Stopped"))
         self._show_user_decision(QCoreApplication.translate("AgentTurnBubble", "— Stopped —"))
 
@@ -875,7 +910,6 @@ class AgentTurnBubble(QFrame):
         self._stream_html = ""
         self._last_stream_text = ""
         self._last_stream_html = ""
-        self._auto_format = False
         self._reset_format_cache()
         self._done = False
         self._stream_doc_dirty = False
@@ -890,35 +924,45 @@ class AgentTurnBubble(QFrame):
         )
 
     def _reset_format_cache(self) -> None:
-        self._fmt_sig = None
-        self._fmt_base_len = 0
-        self._fmt_base_html = ""
-        self._fmt_pending_text = None
-        if self._fmt_debounce_timer.isActive():
-            self._fmt_debounce_timer.stop()
+        self._render_ms = 0
+        self._fmt_debounce_timer.stop()
 
-    def _do_fmt_reparse(self) -> None:
-        """Debounced full re-parse of accumulated streaming text.
-
-        Called 200ms after the last fence/table marker change. Updates the
-        cached base HTML so subsequent inline-delta appends are correct.
-        """
-        text = self._last_stream_text
-        if text is None:
-            return
-        self._fmt_base_html = _md_to_html(text) if text else ""
-        self._fmt_base_len = len(text)
-        self._fmt_pending_text = None
-        # Refresh the visible label with the newly parsed base.
+    def _render_stream(self) -> None:
+        """Show the streamed text so far, formatted like the finished answer, with the typing cursor."""
+        clock = QElapsedTimer()
+        clock.start()
         cursor = f'<span style="color:{_TEXT_3};font-weight:300;">|</span>' if not self._done else ""
-        body = self._fmt_base_html
-        self._last_stream_text = text
-        self._last_stream_html = body
-        self._stream_html = body
-        self._set_text(body + cursor)
+        text = self._last_stream_text
+        if len(text) < self._frozen_len:
+            self._set_text("")  # the text was rewound: drop the frozen labels and start over
+        self._freeze_head(text)
+        body = _stream_markup(text[self._frozen_len:], lead=not self._frozen)
+        self._stream_html = self._last_stream_html = body.replace(_CURSOR_MARK, "")
+        self._set_text(body.replace(_CURSOR_MARK, cursor), keep_frozen=self._frozen_len > 0)
         self._stream_doc_dirty = False
+        self._render_ms = clock.elapsed()
         if not self._geo_timer.isActive():
             self._geo_timer.start()
+
+    def _freeze_head(self, text: str) -> None:
+        """Move finished paragraphs of a long answer out of the label that is redrawn every frame."""
+        if len(text) - self._frozen_len <= _FREEZE_CHARS:
+            return
+        start = self._frozen_len
+        cut = text.rfind("\n\n", start)
+        # Never split inside a ``` fence: the part to freeze must hold an even number of them.
+        while cut > start and text.count("```", start, cut) % 2:
+            cut = text.rfind("\n\n", start, cut)
+        if cut - start < _FREEZE_CHARS // 2:
+            return
+        lbl = self._new_text_label()
+        lbl.setText(_md_to_html(text[start:cut], lead=not self._frozen))
+        width = self.text_lbl.minimumWidth()
+        if width > 0 and width == self.text_lbl.maximumWidth():
+            lbl.setFixedWidth(width)
+        self._answer_layout.insertWidget(len(self._frozen), lbl)
+        self._frozen.append(lbl)
+        self._frozen_len = cut + 2
 
     def _stop_progress(self) -> None:
         if self._progress_timer.isActive():
@@ -944,7 +988,7 @@ class AgentTurnBubble(QFrame):
         if not self._progress_text:
             return
         frame = _SPINNER_FRAMES[self._progress_phase % len(_SPINNER_FRAMES)]
-        tail = "." * (self._progress_phase % 4)
+        dots = self._progress_phase % 4
         self._progress_phase += 1
         stalled = (
             self._progress_elapsed.isValid()
@@ -952,8 +996,13 @@ class AgentTurnBubble(QFrame):
         )
         spinner_color = _WARN if stalled else _TEXT_3
         # One inline line (no markdown → no <p>), so the spinner sits beside the label.
-        label = _html.escape(f"{self._progress_text}{tail}{self._progress_elapsed_suffix()}")
+        label = _html.escape(self._progress_text)
         label = re.sub(r"`([^`]+)`", rf'<span style="font-family:{MONO_STACK};">\1</span>', label)
+        # The dots not shown yet still take their space, so the elapsed counter does not slide sideways.
+        label += (
+            f'{"." * dots}<span style="color:transparent;">{"." * (3 - dots)}</span>'
+            f'{_html.escape(self._progress_elapsed_suffix())}'
+        )
         hint = ""
         if stalled:
             warning = QCoreApplication.translate("AgentTurnBubble", " — taking longer than usual, press Esc to stop")
@@ -992,44 +1041,59 @@ class AgentTurnBubble(QFrame):
         self.updateGeometry()
 
     def set_footer(self, model: str = "", elapsed: str = "") -> None:
-        """Quiet row under a finished answer: Copy · model · duration."""
+        """Quiet row under a finished answer: Copy · Save · model · duration."""
         if self._footer is None:
             self._footer = QWidget(self)
-            self._footer.setStyleSheet("background:transparent;")
             row = QHBoxLayout(self._footer)
             row.setContentsMargins(2, 8, 2, 0)
             row.setSpacing(8)
-            copy_btn = QPushButton(QCoreApplication.translate("AgentTurnBubble", "⧉ Copy"))
+            copy_btn = QPushButton(QCoreApplication.translate("AgentTurnBubble", "Copy"))
             copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            copy_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             copy_btn.setToolTip(QCoreApplication.translate("AgentTurnBubble", "Copy response as Markdown"))
             copy_btn.setStyleSheet(
                 f"QPushButton {{ color:{_TEXT_3}; background:transparent; border:none;"
                 f" padding:0; font-size:{fs(11)}px; }}"
-                f"QPushButton:hover {{ color:{_TEXT}; }}"
+                f"QPushButton:hover, QPushButton:focus {{ color:{_TEXT}; }}"
+                f"QPushButton:focus {{ text-decoration:underline; }}"
             )
-            copy_btn.clicked.connect(self._copy_answer)
+            copy_btn.clicked.connect(
+                lambda _checked=False, label=copy_btn.text(): self._copy_answer(copy_btn, label)
+            )
             row.addWidget(copy_btn)
-            self._footer_meta = QLabel("")
-            self._footer_meta.setTextFormat(Qt.TextFormat.PlainText)
+            save_btn = QPushButton("↓ " + QCoreApplication.translate("AgentTurnBubble", "Save"))
+            save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            save_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            save_btn.setToolTip(QCoreApplication.translate("AgentTurnBubble", "Save response (.md)"))
+            save_btn.setStyleSheet(copy_btn.styleSheet())
+            save_btn.clicked.connect(
+                lambda _checked=False, label=save_btn.text(): self._save_text(save_btn, label)
+            )
+            row.addWidget(save_btn)
+            self._footer_meta = ElidedLabel("")
             self._footer_meta.setStyleSheet(
                 f"color:{_TEXT_4}; background:transparent; font-size:{fs(11)}px;"
             )
-            row.addWidget(self._footer_meta)
-            row.addStretch(1)
+            row.addWidget(self._footer_meta, 1)
             self._outer.addWidget(self._footer)
-        bits = [b for b in (model, f"worked for {elapsed}" if elapsed else "") if b]
+        worked = QCoreApplication.translate("AgentTurnBubble", "worked for {elapsed}").format(elapsed=elapsed)
+        bits = [b for b in (model, worked if elapsed else "") if b]
         self._footer_meta.setText("  ·  ".join(bits))
         self._footer.setVisible(bool(self._stream_text.strip()))
         self.updateGeometry()
 
-    def _copy_answer(self) -> None:
+    def _copy_answer(self, btn=None, label: str = "") -> None:
         if self._stream_text.strip():
             _copy_to_clipboard(self._stream_text)
+            if btn is not None:
+                _flash(btn, label, QCoreApplication.translate("AgentTurnBubble", "Copied"))
 
     # ── Layout ────────────────────────────────────────────────────────────
 
     def hasHeightForWidth(self):
-        return True
+        # Qt asks the layout, not heightForWidth() below. Claiming True while the layout has no
+        # wrapping label left (a turn with tool rows only) made Qt give this turn a height of 0.
+        return self._outer.hasHeightForWidth()
 
     def _content_height(self, width):
         """Tight height the turn needs at ``width`` — sum of the visible rows."""
@@ -1049,6 +1113,16 @@ class AgentTurnBubble(QFrame):
             lh += inset_h
         else:
             lh = 0
+        if self._segments or self._frozen:
+            # More widgets share the answer frame: the frozen head of a long streaming answer
+            # above text_lbl, the tables and text of a finished answer below it.
+            inset_w, inset_h = self._text_inset()
+            gap = self._answer_layout.spacing()
+            if not lh:
+                lh = inset_h - gap
+            for seg in [*self._frozen, *self._segments]:
+                seg_h = seg.heightForWidth(inner_w - inset_w) if seg.hasHeightForWidth() else seg.maximumHeight()
+                lh += gap + seg_h
 
         def _area_h(area):
             return area.sizeHint().height() if area.isVisible() else 0

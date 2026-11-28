@@ -1,8 +1,8 @@
 """Reusable hover-to-download affordance for chat response widgets.
 
-A small ``⤓`` button is overlaid on the top-right of a host widget and shown
-only while the cursor is over the host (or the button itself). Clicking it runs
-the host's save callback. Save helpers cover the native format per content type:
+A small ``↓`` button is overlaid on the top-right of a host widget and shown
+only while the cursor is over the host (or the button itself), or always when
+``persistent``. Clicking it runs the host's save callback. Save helpers cover the native format per content type:
 text → Markdown, chart/stats widgets → PNG / CSV, GIF → file copy.
 
 Stdlib + PyQGIS only.
@@ -13,11 +13,11 @@ import json as _json
 import os
 import shutil
 
-from qgis.PyQt.QtCore import QCoreApplication, QEvent, Qt
-from qgis.PyQt.QtGui import QCursor
-from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox, QToolButton
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer
+from qgis.PyQt.QtGui import QCursor, QPixmap, QRegion
+from qgis.PyQt.QtWidgets import QFileDialog, QLabel, QMessageBox, QSizePolicy, QToolButton, QWidget
 
-from .theme import DOCK_BORDER, DOCK_SURFACE_2, DOCK_TEXT, DOCK_TEXT_2, DOCK_TEXT_4
+from .theme import DOCK_BLUE, DOCK_BORDER, DOCK_SUCCESS, DOCK_SURFACE_2, DOCK_TEXT, DOCK_TEXT_2, DOCK_TEXT_4, fs
 
 _BTN_STYLE = f"""
     QToolButton {{
@@ -25,39 +25,107 @@ _BTN_STYLE = f"""
         color: {DOCK_TEXT_2};
         border: 1px solid {DOCK_BORDER};
         border-radius: 6px;
-        font-size: 13px;
         padding: 0px;
     }}
     QToolButton:hover {{
         color: {DOCK_TEXT};
         border-color: {DOCK_TEXT_4};
     }}
+    QToolButton:focus {{
+        color: {DOCK_TEXT};
+        border-color: {DOCK_BLUE};
+    }}
+    QToolButton[saved="true"] {{
+        color: {DOCK_SUCCESS};
+        border-color: {DOCK_SUCCESS};
+    }}
 """
 
 
+def button_size():
+    """Side of the square save button; hosts keep this much of their top-right corner clear."""
+    return fs(13) + 9
+
+
+def _window(parent):
+    # Dialogs parented to a result card inherit its dark stylesheet; the window gives them QGIS's theme.
+    return parent.window() if parent is not None else None
+
+
+class ElidedLabel(QLabel):
+    """One-line plain-text label that elides to its width; the full text moves to the tooltip."""
+
+    def __init__(self, text, mode=Qt.TextElideMode.ElideRight, tooltip=None, parent=None):
+        super().__init__(text, parent)
+        self._full = text
+        self._mode = mode
+        self._tooltip = tooltip
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setToolTip(tooltip or "")
+
+    def setStyleSheet(self, sheet):
+        # Bare declarations also restyle this label's tooltip: its light text lands on the platform's pale tip.
+        super().setStyleSheet(sheet if "{" in sheet else f"QLabel {{ {sheet} }}")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        shown = self.fontMetrics().elidedText(self._full, self._mode, self.contentsRect().width())
+        self.setText(shown)
+        self.setToolTip(self._tooltip or (self._full if shown != self._full else ""))
+
+
 class HoverDownloadButton(QToolButton):
-    """A ``⤓`` button overlaid top-right of ``host``, visible on hover.
+    """A ``↓`` button overlaid top-right of ``host``, visible on hover.
 
     ``on_click`` is a no-argument callable invoked when the button is pressed.
+    When it returns the saved path (as the ``save_*`` helpers do) the button
+    confirms the save for a moment. ``persistent`` keeps the button visible, so
+    it is reachable by keyboard and on touch; the host must then keep its own
+    content out of the top-right 28 px.
     The button is an absolutely-positioned child (not part of any layout), so
     it never affects the host's geometry.
     """
 
-    def __init__(self, host, on_click, tooltip=None):
+    def __init__(self, host, on_click, tooltip=None, persistent=False):
         super().__init__(host)
         self._host = host
-        self.setText("⤓")  # ⤓ downwards arrow to bar
-        self.setToolTip(
-            QCoreApplication.translate("Downloadable", "Download")
-            if tooltip is None else tooltip
-        )
+        self._on_click = on_click
+        self._persistent = persistent
+        self._tip = QCoreApplication.translate("Downloadable", "Download") if tooltip is None else tooltip
+        self.setText("↓")  # in every UI font, unlike the "arrow to bar" glyph
+        self.setToolTip(self._tip)
+        self.setAccessibleName(self._tip)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(_BTN_STYLE)
-        self.setFixedSize(22, 22)
-        self.clicked.connect(lambda: on_click())
-        self.hide()
+        self.setStyleSheet(_BTN_STYLE + f"QToolButton {{ font-size: {fs(13)}px; }}")
+        self.setFixedSize(button_size(), button_size())
+        self.clicked.connect(self._run)
+        self.setVisible(persistent)
         host.installEventFilter(self)
         self._reposition()
+
+    def _run(self):
+        self._show_saved(False, self._tip)  # a confirmation still showing belongs to the previous save
+        saved = self._on_click()
+        if isinstance(saved, str) and saved:
+            self._show_saved(True, QCoreApplication.translate("Downloadable", "Saved to {name}").format(
+                name=os.path.basename(saved)
+            ))
+            QTimer.singleShot(2500, self._reset)
+
+    def _reset(self):
+        try:
+            self._show_saved(False, self._tip)
+        except RuntimeError:  # host closed while the confirmation was showing
+            pass
+
+    def _show_saved(self, saved, tip):
+        self.setText("✓" if saved else "↓")
+        self.setToolTip(tip)
+        self.setAccessibleDescription(tip if saved else "")
+        self.setProperty("saved", saved)
+        self.style().unpolish(self)
+        self.style().polish(self)
 
     def eventFilter(self, obj, event):
         if obj is self._host:
@@ -69,7 +137,7 @@ class HoverDownloadButton(QToolButton):
             elif etype == QEvent.Type.Leave:
                 # Keep visible if the cursor merely moved onto the button.
                 pt = self._host.mapFromGlobal(QCursor.pos())
-                if not self.geometry().contains(pt):
+                if not self._persistent and not self.geometry().contains(pt):
                     self.hide()
             elif etype == QEvent.Type.Resize:
                 self._reposition()
@@ -86,7 +154,9 @@ class HoverDownloadButton(QToolButton):
 # --------------------------------------------------------------------------- #
 
 def _ask_path(parent, default_name, file_filter):
-    path, _ = QFileDialog.getSaveFileName(parent, QCoreApplication.translate("Downloadable", "Save"), default_name, file_filter)
+    path, _ = QFileDialog.getSaveFileName(
+        _window(parent), QCoreApplication.translate("Downloadable", "Save"), default_name, file_filter
+    )
     return path
 
 
@@ -119,63 +189,91 @@ def _looks_like_json(text):
         return False
 
 
+def _warn_failed(parent, path, exc):
+    QMessageBox.warning(
+        _window(parent),
+        QCoreApplication.translate("Downloadable", "Save failed"),
+        QCoreApplication.translate("Downloadable", "Could not save to {path}.\n{reason}").format(
+            path=path, reason=exc.strerror or str(exc)
+        ),
+    )
+
+
+# Every save_* helper returns the saved path, or None when cancelled or failed.
+
 def save_text(parent, text, default_name="response.md"):
     """Save markdown/plain text to a .md (or .txt) file."""
     path = _ask_path(parent, default_name, QCoreApplication.translate("Downloadable", "Markdown (*.md);;Text (*.txt)"))
     if not path:
-        return
+        return None
     try:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text or "")
     except OSError as exc:
-        QMessageBox.warning(parent, QCoreApplication.translate("Downloadable", "Save failed"), str(exc))
+        return _warn_failed(parent, path, exc)
+    return path
 
 
 def save_widget_png(parent, widget, default_name="chart.png"):
-    """Snapshot a widget to a PNG image."""
+    """Snapshot a widget to a PNG image at 2x, without its window background."""
     path = _ask_path(parent, default_name, QCoreApplication.translate("Downloadable", "PNG image (*.png)"))
     if not path:
-        return
+        return None
     if not path.lower().endswith(".png"):
         path += ".png"
     # Hide any overlay download buttons so they are not baked into the snapshot.
-    overlays = [b for b in widget.findChildren(HoverDownloadButton) if b.isVisible()]
+    overlays = [b for b in widget.findChildren(HoverDownloadButton) if not b.isHidden()]
     for btn in overlays:
         btn.hide()
     try:
-        pixmap = widget.grab()
+        pixmap = QPixmap(widget.size() * 2)
+        pixmap.setDevicePixelRatio(2)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        widget.render(pixmap, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
     finally:
         for btn in overlays:
             btn.show()
     if not pixmap.save(path, "PNG"):
-        QMessageBox.warning(parent, QCoreApplication.translate("Downloadable", "Save failed"), QCoreApplication.translate("Downloadable", "Could not write PNG image."))
+        QMessageBox.warning(
+            _window(parent),
+            QCoreApplication.translate("Downloadable", "Save failed"),
+            QCoreApplication.translate("Downloadable", "Could not write PNG image."),
+        )
+        return None
+    return path
 
 
 def save_csv(parent, rows, default_name="data.csv"):
     """Save an iterable of row-iterables as CSV."""
     path = _ask_path(parent, default_name, QCoreApplication.translate("Downloadable", "CSV (*.csv)"))
     if not path:
-        return
+        return None
+    if not path.lower().endswith(".csv"):
+        path += ".csv"
     try:
         with open(path, "w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
             for row in rows:
                 writer.writerow(row)
     except OSError as exc:
-        QMessageBox.warning(parent, QCoreApplication.translate("Downloadable", "Save failed"), str(exc))
+        return _warn_failed(parent, path, exc)
+    return path
 
 
 def save_file_copy(parent, src_path, default_name, file_filter):
     """Copy an existing file (e.g. a temp GIF) to a user-chosen location."""
     if not src_path or not os.path.exists(src_path):
         QMessageBox.warning(
-            parent, QCoreApplication.translate("Downloadable", "Save failed"), QCoreApplication.translate("Downloadable", "The source file is no longer available.")
+            _window(parent),
+            QCoreApplication.translate("Downloadable", "Save failed"),
+            QCoreApplication.translate("Downloadable", "The source file is no longer available."),
         )
-        return
+        return None
     path = _ask_path(parent, default_name, file_filter)
     if not path:
-        return
+        return None
     try:
         shutil.copyfile(src_path, path)
     except OSError as exc:
-        QMessageBox.warning(parent, QCoreApplication.translate("Downloadable", "Save failed"), str(exc))
+        return _warn_failed(parent, path, exc)
+    return path

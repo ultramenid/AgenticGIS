@@ -26,6 +26,10 @@ DEFAULTS = {
     "model": "claude-opus-4-8",
     "api_key": "",
     "api_base_url": "",          # override built-in provider base URL in API-key mode
+    # What the Settings "API key" tab holds while another mode is active ("provider" and
+    # "model" then describe that mode). Empty in settings saved by 0.4.6 and older.
+    "api_provider": "",
+    "api_model": "",
     # Custom endpoint (when provider == "custom")
     "custom_base_url": "",
     "custom_api_key": "",       # separate from api_key (API-key mode)

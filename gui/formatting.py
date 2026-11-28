@@ -12,6 +12,26 @@ def localize_decimal(value):
     return value.replace(".", QLocale().decimalPoint())
 
 
+def format_number(value):
+    """Number for display in charts, tooltips and stats: locale digit grouping and decimal mark.
+
+    Whole numbers show no decimals, other values two (``4,218,830.52``); below 1 four significant
+    digits (``0.0004``); scientific only beyond 1e15 or under 1e-4. Exports keep the raw value.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return str(value)
+    locale = QLocale()
+    size = abs(value)
+    try:
+        if value == int(value) and size < 1e15:
+            return locale.toString(int(value))
+    except (OverflowError, ValueError):  # inf / nan
+        return str(value)
+    if 1 <= size < 1e15:
+        return locale.toString(float(value), "f", 2)
+    return locale.toString(float(value), "g", 4)
+
+
 def format_elapsed(seconds):
     """``42`` → ``"42s"``, ``243`` → ``"4m 3s"``, ``3720`` → ``"1h 2m"``."""
     try:
@@ -62,7 +82,7 @@ def _clip(text, limit):
 
 
 _TOOL_LABELS = {
-    "run_pyqgis": QT_TRANSLATE_NOOP("ToolNames", "Run pyqgis"),
+    "run_pyqgis": QT_TRANSLATE_NOOP("ToolNames", "Run PyQGIS"),
     "get_project_state": QT_TRANSLATE_NOOP("ToolNames", "Get project state"),
     "list_layers": QT_TRANSLATE_NOOP("ToolNames", "List layers"),
     "get_layer_fields": QT_TRANSLATE_NOOP("ToolNames", "Get layer fields"),
@@ -73,10 +93,10 @@ _TOOL_LABELS = {
     "run_processing": QT_TRANSLATE_NOOP("ToolNames", "Run processing"),
     "add_layer": QT_TRANSLATE_NOOP("ToolNames", "Add layer"),
     "zoom_to_layer": QT_TRANSLATE_NOOP("ToolNames", "Zoom to layer"),
-    "gee_status": QT_TRANSLATE_NOOP("ToolNames", "Gee status"),
-    "gee_dataset_info": QT_TRANSLATE_NOOP("ToolNames", "Gee dataset info"),
-    "gee_add_layer": QT_TRANSLATE_NOOP("ToolNames", "Gee add layer"),
-    "gee_animation": QT_TRANSLATE_NOOP("ToolNames", "Gee animation"),
+    "gee_status": QT_TRANSLATE_NOOP("ToolNames", "GEE status"),
+    "gee_dataset_info": QT_TRANSLATE_NOOP("ToolNames", "GEE dataset info"),
+    "gee_add_layer": QT_TRANSLATE_NOOP("ToolNames", "GEE add layer"),
+    "gee_animation": QT_TRANSLATE_NOOP("ToolNames", "GEE animation"),
     "remove_layer": QT_TRANSLATE_NOOP("ToolNames", "Remove layer"),
     "clear_layers": QT_TRANSLATE_NOOP("ToolNames", "Clear layers"),
     "save_project": QT_TRANSLATE_NOOP("ToolNames", "Save project"),
@@ -93,7 +113,7 @@ _TOOL_LABELS = {
     "clear_selection": QT_TRANSLATE_NOOP("ToolNames", "Clear selection"),
     "invert_selection": QT_TRANSLATE_NOOP("ToolNames", "Invert selection"),
     "reproject_layer": QT_TRANSLATE_NOOP("ToolNames", "Reproject layer"),
-    "set_project_crs": QT_TRANSLATE_NOOP("ToolNames", "Set project crs"),
+    "set_project_crs": QT_TRANSLATE_NOOP("ToolNames", "Set project CRS"),
     "analyze_raster": QT_TRANSLATE_NOOP("ToolNames", "Analyze raster"),
     "get_algorithm_parameters": QT_TRANSLATE_NOOP("ToolNames", "Get algorithm parameters"),
     "field_calculator": QT_TRANSLATE_NOOP("ToolNames", "Field calculator"),

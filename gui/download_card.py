@@ -6,16 +6,17 @@ Displays filename, file type, and a download button.
 
 import os
 
-from qgis.PyQt.QtCore import QCoreApplication, Qt
+from qgis.PyQt.QtCore import QCoreApplication, QFileInfo, Qt
 from qgis.PyQt.QtGui import QFont
 from qgis.PyQt.QtWidgets import (
+    QFileIconProvider,
     QFrame,
     QHBoxLayout,
     QLabel,
     QVBoxLayout,
 )
 
-from .downloadable import HoverDownloadButton, save_file_copy
+from .downloadable import ElidedLabel, HoverDownloadButton, button_size, save_file_copy
 from .formatting import localize_decimal
 from .theme import (
     fs,
@@ -24,21 +25,21 @@ from .theme import (
     DOCK_BORDER as _BORDER,
     DOCK_TEXT as _TEXT,
     DOCK_TEXT_2 as _TEXT_2,
+    DOCK_TEXT_3 as _TEXT_3,
 )
 
 
-_FILE_ICONS = {
-    ".tif": "🗺", ".tiff": "🗺", ".geotiff": "🗺",
-    ".shp": "📐", ".geojson": "📐", ".gpkg": "📐",
-    ".csv": "📊", ".txt": "📄", ".md": "📄",
-    ".json": "📋",
-    ".gif": "🎬", ".png": "🖼", ".jpg": "🖼", ".jpeg": "🖼",
-}
-
-
-def _file_icon(path):
-    ext = os.path.splitext(path)[-1].lower()
-    return _FILE_ICONS.get(ext, "📦")
+def _file_icon_label(path):
+    """The platform's icon for this file type; where it has none, the extension as text."""
+    label = QLabel()
+    pixmap = QFileIconProvider().icon(QFileInfo(path)).pixmap(fs(20), fs(20)) if path else None
+    if pixmap is not None and not pixmap.isNull():
+        label.setPixmap(pixmap)
+    else:
+        label.setText(os.path.splitext(path)[-1].lstrip(".").upper()[:4])
+        label.setStyleSheet(f"QLabel {{ color: {_TEXT_3}; font-size: {fs(10)}px; font-weight: 600; }}")
+        label.setVisible(bool(label.text()))
+    return label
 
 
 def _human_size(path):
@@ -76,22 +77,23 @@ class DownloadWidget(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
 
+        # A temp file may be gone by the time an old session is reopened.
+        exists = bool(file_path) and os.path.exists(file_path)
+
         # File info row
         info_row = QHBoxLayout()
         info_row.setSpacing(10)
+        info_row.setContentsMargins(0, 0, button_size() if exists else 0, 0)  # keep clear of the download button
 
-        icon_label = QLabel(_file_icon(file_path))
-        icon_label.setStyleSheet("font-size: 20px;")
-        info_row.addWidget(icon_label)
+        info_row.addWidget(_file_icon_label(file_path))
 
         name = os.path.basename(file_path) or QCoreApplication.translate("DownloadCard", "Download")
-        name_label = QLabel(name)
-        name_label.setTextFormat(Qt.TextFormat.PlainText)
+        # Middle elision keeps the extension readable; the tooltip carries the full path.
+        name_label = ElidedLabel(name, Qt.TextElideMode.ElideMiddle, tooltip=file_path or None)
         name_label.setFont(ui_font(13, QFont.Weight.DemiBold))
         name_label.setStyleSheet(
-            f"color: {_TEXT}; font-size: {fs(13)}px; background: transparent;"
+            f"color: {_TEXT if exists else _TEXT_3}; font-size: {fs(13)}px; background: transparent;"
         )
-        name_label.setWordWrap(True)
         info_row.addWidget(name_label, 1)
 
         size_label = QLabel(_human_size(file_path))
@@ -104,6 +106,10 @@ class DownloadWidget(QFrame):
 
         # Description (optional)
         desc = data.get("description") or data.get("name") or ""
+        if not exists:
+            desc = QCoreApplication.translate("DownloadCard", "File no longer available")
+        elif os.path.basename(file_path) in desc:
+            desc = ""  # e.g. web_fetch's "Downloaded <name> (<n> bytes)" only repeats the card
         if desc:
             desc_label = QLabel(desc)
             desc_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -114,14 +120,16 @@ class DownloadWidget(QFrame):
             layout.addWidget(desc_label)
 
         # Download button
-        HoverDownloadButton(
-            self, self._save,
-            tooltip=QCoreApplication.translate("DownloadCard", "Download file"),
-        )
+        if exists:
+            HoverDownloadButton(
+                self, self._save,
+                tooltip=QCoreApplication.translate("DownloadCard", "Download file"),
+                persistent=True,
+            )
 
     def _save(self):
-        if not self._file_path or not os.path.exists(self._file_path):
-            return
+        if not self._file_path:
+            return None
         name = os.path.basename(self._file_path)
         ext = os.path.splitext(name)[-1].lower()
         filter_map = {
@@ -133,4 +141,4 @@ class DownloadWidget(QFrame):
             ".txt": QCoreApplication.translate("DownloadCard", "Text (*.txt)"), ".md": "Markdown (*.md)",
         }
         filt = filter_map.get(ext, QCoreApplication.translate("DownloadCard", "File (*{ext})").format(ext=ext))
-        save_file_copy(self, self._file_path, name, filt)
+        return save_file_copy(self, self._file_path, name, filt)

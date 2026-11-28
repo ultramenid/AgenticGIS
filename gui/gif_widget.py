@@ -5,19 +5,26 @@ Matches ChartWidget styling and design tokens.
 """
 
 import os
+from importlib.util import find_spec
+
 from qgis.PyQt.QtCore import QCoreApplication, Qt
 from qgis.PyQt.QtGui import QMovie
 from qgis.PyQt.QtWidgets import (
     QFrame, QVBoxLayout, QLabel
 )
 
-from .downloadable import HoverDownloadButton, save_file_copy, _safe_name
+from .downloadable import ElidedLabel, HoverDownloadButton, button_size, save_file_copy, _safe_name
 from .theme import (
     fs,
     DOCK_SURFACE as _SURFACE,
     DOCK_BORDER as _BORDER,
-    DOCK_TEXT as _TEXT,
     DOCK_TEXT_2 as _TEXT_2,
+    DOCK_TEXT_3 as _TEXT_3,
+)
+
+_BADGE_STYLE = (
+    "background-color: rgba(0, 0, 0, 160); color: #ffffff;"
+    " font-size: {size}px; font-weight: 600; padding: 2px 8px; border-radius: 4px;"
 )
 
 # Design tokens — match ChartWidget
@@ -49,9 +56,14 @@ class GifWidget(QFrame):
         self._gif_path = gif_path
         self._name = name
         # Optional per-frame captions (e.g. ["2020","2021",...]), one per frame
-        # in playback order. Overlaid on the animation, synced to the frame.
-        self._frame_labels = [str(x) for x in (data.get("frame_labels") or [])]
+        # in playback order. The toolkit burns them into the file whenever Pillow
+        # is installed (the saved GIF then carries them too); only without it are
+        # they overlaid here, or every frame would show its caption twice.
+        burned = data.get("labels_burned", find_spec("PIL") is not None)
+        self._frame_labels = [] if burned else [str(x) for x in (data.get("frame_labels") or [])]
         self._label_overlay = None
+        self._paused_badge = None
+        self._native_size = None
 
         # Layout: title label + animation label
         layout = QVBoxLayout()
@@ -59,37 +71,40 @@ class GifWidget(QFrame):
         layout.setSpacing(8)
 
         # Title label (muted)
-        title_label = QLabel(data.get("name") or QCoreApplication.translate("GifWidget", "Animation"))
-        title_label.setTextFormat(Qt.TextFormat.PlainText)
+        title_label = ElidedLabel(data.get("name") or QCoreApplication.translate("GifWidget", "Animation"))
         title_label.setStyleSheet(f"color: {_TEXT_2}; font-size: {fs(12)}px;")
+        title_label.setContentsMargins(0, 0, button_size(), 0)  # keep clear of the save button
+        self.setAccessibleName(title_label.text())
 
         # Animation label
         animation_label = QLabel()
         animation_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         animation_label.setWordWrap(True)
-        animation_label.setMinimumHeight(200)
-        animation_label.setStyleSheet(
-            f"background-color: {_SURFACE}; color: {_TEXT};"
+        animation_label.setMinimumWidth(1)  # the frame is scaled to the card, never the other way round
+        animation_label.setStyleSheet(  # scoped, so its tooltip keeps the dock's tooltip style
+            f"QLabel {{ background-color: {_SURFACE}; color: {_TEXT_3}; font-size: {fs(12)}px; }}"
         )
         self._animation_label = animation_label
 
-        # Try to load and play the GIF
-        if gif_path and os.path.exists(gif_path):
-            movie = QMovie(gif_path)
-            if movie.isValid():
-                animation_label.setMovie(movie)
-                # Keep a reference to prevent garbage collection
-                self._movie = movie
-                if self._frame_labels:
-                    self._build_label_overlay(animation_label)
-                    movie.frameChanged.connect(self._on_frame_changed)
-                movie.start()
-            else:
-                # GIF file exists but is not valid
-                animation_label.setText(QCoreApplication.translate("GifWidget", "Animation no longer available."))
-                self._movie = None
+        # Try to load and play the GIF; a file with no readable frame counts as missing.
+        movie = QMovie(gif_path) if gif_path and os.path.exists(gif_path) else None
+        if movie is not None and movie.isValid() and movie.jumpToFrame(0) and not movie.currentPixmap().isNull():
+            self._native_size = movie.currentPixmap().size()
+            animation_label.setMovie(movie)
+            animation_label.setToolTip(QCoreApplication.translate("GifWidget", "Click to pause or play"))
+            # Keep a reference to prevent garbage collection
+            self._movie = movie
+            if self._frame_labels:
+                self._build_label_overlay(animation_label)
+                movie.frameChanged.connect(self._on_frame_changed)
+            badge = QLabel(QCoreApplication.translate("GifWidget", "Paused"), animation_label)
+            badge.setStyleSheet(_BADGE_STYLE.format(size=fs(11)))
+            badge.adjustSize()
+            badge.hide()
+            self._paused_badge = badge
+            movie.start()
         else:
-            # GIF path is missing, None, or file does not exist
+            animation_label.setMinimumHeight(fs(64))
             animation_label.setText(QCoreApplication.translate("GifWidget", "Animation no longer available."))
             self._movie = None
 
@@ -98,18 +113,17 @@ class GifWidget(QFrame):
         layout.addStretch()
         self.setLayout(layout)
 
-        # Hover-to-download: save the animated GIF to disk.
-        HoverDownloadButton(self, self._save, tooltip=QCoreApplication.translate("GifWidget", "Save GIF"))
+        # Save the animated GIF to disk.
+        if self._movie is not None:
+            HoverDownloadButton(
+                self, self._save, tooltip=QCoreApplication.translate("GifWidget", "Save GIF"), persistent=True
+            )
 
     def _build_label_overlay(self, host):
         """Create the per-frame caption overlaid on the animation."""
         overlay = QLabel(host)
         overlay.setTextFormat(Qt.TextFormat.PlainText)
-        overlay.setStyleSheet(
-            "background-color: rgba(0, 0, 0, 160); color: #ffffff;"
-            " font-size: 14px; font-weight: 600; padding: 2px 8px;"
-            " border-radius: 4px;"
-        )
+        overlay.setStyleSheet(_BADGE_STYLE.format(size=fs(14)))
         overlay.setText(self._frame_labels[0])
         overlay.adjustSize()
         overlay.show()
@@ -133,128 +147,39 @@ class GifWidget(QFrame):
         if overlay is None or host is None:
             return
         margin = 8
-        x = max(0, host.width() - overlay.width() - margin)
+        # The frame is centred in the label; anchor the caption to the frame, not the label.
+        scaled = self._movie.scaledSize() if self._movie is not None else None
+        frame_w = scaled.width() if scaled is not None and scaled.isValid() else host.width()
+        x = max(0, (host.width() + min(frame_w, host.width())) // 2 - overlay.width() - margin)
         y = max(0, host.height() - overlay.height() - margin)
         overlay.move(x, y)
 
+    def _fit_movie(self):
+        """Scale the animation down to the card width; cropping would hide the edges of the study area."""
+        if self._movie is None:
+            return
+        size = self._native_size
+        avail = self.width() - 24
+        if size.width() > avail > 0:
+            size = size.scaled(avail, 100000, Qt.AspectRatioMode.KeepAspectRatio)
+        if size != self._movie.scaledSize():
+            self._movie.setScaledSize(size)
+            self._animation_label.setFixedHeight(size.height())
+            self._movie.jumpToNextFrame()  # the frame on screen was decoded at the old size
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._fit_movie()
         self._position_label_overlay()
 
+    def mousePressEvent(self, event):
+        if self._movie is not None and event.button() == Qt.MouseButton.LeftButton:
+            running = self._movie.state() == QMovie.MovieState.Running
+            self._movie.setPaused(running)
+            self._paused_badge.setVisible(running)
+            self._paused_badge.move(8, 8)
+        else:
+            super().mousePressEvent(event)
+
     def _save(self):
-        # Prefer Pillow-baked GIF with labels; fall back to original file copy.
-        baked = self._bake_labels_to_gif()
-        if baked and os.path.exists(baked):
-            save_file_copy(
-                self,
-                baked,
-                _safe_name(self._name, "animation", ".gif"),
-                "GIF (*.gif)",
-            )
-            try:
-                os.remove(baked)
-            except OSError:
-                pass
-            return
-        # Pillow unavailable or failed — save the original GIF without labels.
-        save_file_copy(
-            self,
-            self._gif_path,
-            _safe_name(self._name, "animation", ".gif"),
-            "GIF (*.gif)",
-        )
-
-    # ── Optional Pillow label-burning ──────────────────────────────────────
-
-    def _bake_labels_to_gif(self):
-        """Re-encode the GIF so per-frame labels are burned into every frame.
-
-        Returns the path of a temporary baked GIF, or None if Pillow is not
-        available or the bake fails.  The caller is responsible for deleting the
-        temp file after copying it to the user's chosen location.
-        """
-        if not self._gif_path or not self._frame_labels:
-            return None
-        try:
-            from PIL import Image, ImageDraw, ImageFont
-        except Exception:
-            return None
-        gif_path = self._gif_path
-        labels = self._frame_labels
-        try:
-            img = Image.open(gif_path)
-        except Exception:
-            return None
-        frames = []
-        durations = []
-        frame_idx = 0
-        while True:
-            try:
-                # Copy frame so we can modify it
-                frame = img.copy()
-            except Exception:
-                break
-            # Convert palette images to RGB for text drawing
-            if frame.mode in ("P", "L", "1"):
-                frame = frame.convert("RGB")
-            # Draw label for this frame (loop if fewer labels than frames)
-            label = labels[min(frame_idx, len(labels) - 1)] if labels else ""
-            if label:
-                draw = ImageDraw.Draw(frame)
-                # Use a system font if available; fall back to default bitmap
-                try:
-                    font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 18)
-                except Exception:
-                    try:
-                        font = ImageFont.truetype("arial.ttf", 18)
-                    except Exception:
-                        font = ImageFont.load_default()
-                # Measure text and position bottom-right with padding
-                bbox = draw.textbbox((0, 0), label, font=font)
-                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-                pad = 8
-                x = max(0, frame.width - tw - pad)
-                y = max(0, frame.height - th - pad)
-                # Dark translucent background pill behind text
-                pill = (
-                    max(0, x - 4),
-                    max(0, y - 2),
-                    min(frame.width, x + tw + 4),
-                    min(frame.height, y + th + 4),
-                )
-                draw.rectangle(pill, fill=(0, 0, 0, 160))
-                draw.text((x, y), label, fill=(255, 255, 255, 255), font=font)
-            # Convert back to palette for GIF
-            frames.append(frame.convert("P", palette=Image.ADAPTIVE))
-            # Duration in ms (default 100 ms)
-            dur = img.info.get("duration", 100)
-            durations.append(dur if dur is not None else 100)
-            frame_idx += 1
-            try:
-                img.seek(frame_idx)
-            except EOFError:
-                break
-        if not frames:
-            return None
-        # Save baked GIF to a temp file next to the original
-        import tempfile
-        fd, tmp_path = tempfile.mkstemp(
-            suffix="_labeled.gif", dir=os.path.dirname(gif_path)
-        )
-        os.close(fd)
-        try:
-            frames[0].save(
-                tmp_path,
-                save_all=True,
-                append_images=frames[1:],
-                duration=durations,
-                loop=img.info.get("loop", 0),
-                optimize=False,
-            )
-        except Exception:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-            return None
-        return tmp_path
+        return save_file_copy(self, self._gif_path, _safe_name(self._name, "animation", ".gif"), "GIF (*.gif)")

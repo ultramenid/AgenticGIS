@@ -241,6 +241,7 @@ class AgenticGisPlugin:
     def _open_settings(self):
         from .gui.settings_dialog import SettingsDialog
 
+        font_scale = self.config.get("font_scale")
         dialog = SettingsDialog(self.config, self.iface.mainWindow())
         dialog.exec()
         # Backend is rebuilt lazily on the next send via _get_backend().
@@ -248,6 +249,9 @@ class AgenticGisPlugin:
         # message is fast.
         if self._dock is not None:
             try:
+                if self.config.get("font_scale") != font_scale:
+                    # Sizes are baked in at build time; rebuild so the whole dock changes at once.
+                    self._dock.rebuild_ui()
                 self._dock.refresh_composer()
                 self._dock._maybe_prewarm()
             except Exception:  # nosec B110

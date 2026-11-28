@@ -13,13 +13,12 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout,
 )
 
-from .downloadable import HoverDownloadButton, save_csv, _safe_name
-from .formatting import localize_decimal
+from .downloadable import ElidedLabel, HoverDownloadButton, button_size, save_csv, _safe_name
+from .formatting import format_number
 from .theme import (
     fs,
     ui_font,
     DOCK_SURFACE as _SURFACE,
-    DOCK_SURFACE as _INPUT_BG,
     DOCK_BORDER as _BORDER,
     DOCK_TEXT as _TEXT,
     DOCK_TEXT_2 as _TEXT_2,
@@ -45,7 +44,7 @@ class StatsWidget(QFrame):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet(f"""
             StatsWidget {{
-                background-color: {_INPUT_BG};
+                background-color: {_SURFACE};
                 border: 1px solid {_BORDER};
                 border-radius: 12px;
             }}
@@ -57,14 +56,16 @@ class StatsWidget(QFrame):
         main_layout.setContentsMargins(14, 12, 14, 12)
 
         layer_name = self.stats_data.get("layer_name", QCoreApplication.translate("StatsWidget", "Layer"))
-        title = QLabel(layer_name)
-        title.setTextFormat(Qt.TextFormat.PlainText)
+        field = self.stats_data.get("field")
+        # The min/max/mean below describe one field, so name it next to the layer.
+        title = ElidedLabel(f"{layer_name} · {field}" if field else layer_name, Qt.TextElideMode.ElideMiddle)
         title.setFont(ui_font(13, QFont.Weight.DemiBold))
         title.setStyleSheet(f"color: {_TEXT}; background: transparent;")
+        title.setContentsMargins(0, 0, button_size(), 0)  # keep clear of the save button
         main_layout.addWidget(title)
 
-        grid = QGridLayout()
-        grid.setSpacing(6)
+        self._grid = QGridLayout()
+        self._grid.setSpacing(6)
 
         stats_list = []
         self._stats_rows = []
@@ -72,10 +73,7 @@ class StatsWidget(QFrame):
         def add_stat(export_label, display_label, value, text=None):
             # Stable CSV metric captions and numbers are part of the export.
             self._stats_rows.append((export_label, str(value) if text is None else text))
-            display_value = str(value) if text is None else text
-            if isinstance(value, float):
-                display_value = localize_decimal(display_value)
-            stats_list.append((display_label, display_value))
+            stats_list.append((display_label, format_number(value)))
         total_features = self.stats_data.get("total_features")
         if total_features is not None:
             add_stat("Features", QCoreApplication.translate("StatsWidget", "Features"), total_features)
@@ -84,17 +82,25 @@ class StatsWidget(QFrame):
             add_stat("CRS", QCoreApplication.translate("StatsWidget", "CRS"), crs)
         geometry_type = self.stats_data.get("geometry_type")
         if geometry_type is not None:
-            type_names = {0: "Point", 1: "LineString", 2: "Polygon"}
+            # Live results carry the Qgis enum, restored sessions an int or the enum's name.
+            geometry_type = getattr(geometry_type, "value", geometry_type)
+            if isinstance(geometry_type, str):
+                geometry_type = {"Point": 0, "Line": 1, "Polygon": 2, "Unknown": 3, "Null": 4}.get(
+                    geometry_type.rsplit(".", 1)[-1], geometry_type
+                )
+            type_names = {0: "Point", 1: "LineString", 2: "Polygon", 3: "Unknown", 4: "No geometry"}
             display_types = {
                 0: QCoreApplication.translate("StatsWidget", "Point"),
                 1: QCoreApplication.translate("StatsWidget", "LineString"),
                 2: QCoreApplication.translate("StatsWidget", "Polygon"),
+                3: QCoreApplication.translate("StatsWidget", "Unknown"),
+                4: QCoreApplication.translate("StatsWidget", "No geometry"),
             }
             value = type_names.get(geometry_type, f"Type {geometry_type}")
             self._stats_rows.append(("Geometry", value))
-            display_value = display_types.get(geometry_type) or QCoreApplication.translate("StatsWidget", "Type {number}").format(
-                number=geometry_type
-            )
+            display_value = display_types.get(geometry_type) or QCoreApplication.translate(
+                "StatsWidget", "Type {number}"
+            ).format(number=geometry_type)
             stats_list.append((QCoreApplication.translate("StatsWidget", "Geometry"), display_value))
         distinct = self.stats_data.get("distinct_count")
         if distinct is not None:
@@ -118,31 +124,59 @@ class StatsWidget(QFrame):
         if stdev_val is not None:
             add_stat("StdDev", QCoreApplication.translate("StatsWidget", "StdDev"), stdev_val, f"{stdev_val:.2f}")
 
-        row = 0
-        col = 0
-        for label, value in stats_list:
-            grid.addWidget(self._create_stat_card(label, value), row, col)
-            col += 1
-            if col >= 2:
-                col = 0
-                row += 1
+        self._tiles = [self._create_stat_card(label, value) for label, value in stats_list]
+        self._cols = 0
+        self._regrid(2)
+        main_layout.addLayout(self._grid)
 
-        main_layout.addLayout(grid)
+        note = ""
+        if not stats_list:
+            note = QCoreApplication.translate("StatsWidget", "No statistics available.")
+        elif self.stats_data.get("truncated") and self.stats_data.get("scanned_features"):
+            note = QCoreApplication.translate(
+                "StatsWidget", "Based on the first {scanned} of {total} features."
+            ).format(
+                scanned=format_number(self.stats_data["scanned_features"]),
+                total=format_number(total_features) if total_features is not None else "?",
+            )
+        if note:
+            note_label = QLabel(note)
+            note_label.setWordWrap(True)
+            note_label.setStyleSheet(f"color: {_TEXT_3}; font-size: {fs(11)}px; background: transparent;")
+            main_layout.addWidget(note_label)
 
-        # Hover-to-download: save the metrics as CSV.
-        HoverDownloadButton(self, self._save, tooltip=QCoreApplication.translate("StatsWidget", "Save stats (CSV)"))
+        # Save the metrics as CSV.
+        HoverDownloadButton(
+            self, self._save, tooltip=QCoreApplication.translate("StatsWidget", "Save stats (CSV)"), persistent=True
+        )
+
+    def _regrid(self, cols):
+        if cols == self._cols:
+            return
+        self._cols = cols
+        for i, tile in enumerate(self._tiles):
+            self._grid.removeWidget(tile)
+            self._grid.addWidget(tile, i // cols, i % cols)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Two tiles side by side cut long numbers short in a narrow dock.
+        self._regrid(1 if self.width() < fs(300) else 2)
 
     def _save(self):
         layer_name = self.stats_data.get("layer_name", "Layer")
         rows = [["Metric", "Value"]]
+        if self.stats_data.get("field"):
+            rows.append(["Field", str(self.stats_data["field"])])
         rows.extend([label, value] for label, value in self._stats_rows)
-        save_csv(self, rows, _safe_name(layer_name, "stats", ".csv"))
+        return save_csv(self, rows, _safe_name(layer_name, "stats", ".csv"))
 
     def _create_stat_card(self, label, value):
         card = QFrame()
+        card.setObjectName("statTile")  # scoped, or the border cascades onto the labels inside
         card.setFrameShape(QFrame.Shape.NoFrame)
         card.setStyleSheet(f"""
-            QFrame {{
+            QFrame#statTile {{
                 background-color: {_SURFACE};
                 border: 1px solid {_BORDER};
                 border-radius: 6px;
@@ -152,19 +186,17 @@ class StatsWidget(QFrame):
         layout.setSpacing(2)
         layout.setContentsMargins(10, 8, 10, 8)
 
-        label_widget = QLabel(label)
-        label_widget.setWordWrap(True)
+        label_widget = ElidedLabel(label)
         label_widget.setStyleSheet(
-            f"color: {_TEXT_3}; font-size: {fs(9)}px; background: transparent; letter-spacing: 0.03em;"
+            f"color: {_TEXT_3}; font-size: {fs(9)}px; background: transparent;"
         )
         layout.addWidget(label_widget)
 
-        value_widget = QLabel(str(value))
-        value_widget.setTextFormat(Qt.TextFormat.PlainText)
+        value_widget = ElidedLabel(str(value))
         value_widget.setStyleSheet(
             f"color: {_TEXT_2}; font-size: {fs(14)}px; font-weight: 500; background: transparent;"
         )
-        value_widget.setWordWrap(True)
+        value_widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(value_widget)
 
         return card
