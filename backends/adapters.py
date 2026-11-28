@@ -366,16 +366,47 @@ class ClaudeAdapter(CliAdapter):
 
     auth_status_args = ("auth", "status")
     login_args = ("auth", "login")
-    # No list command; aliases always resolve to the latest release.
+    # No list command; aliases always resolve to the latest release. The full names are
+    # only the fallback for when Claude Code's own files (see local_models) can't be read.
+    _ALIASES = ("fable", "opus", "sonnet", "haiku")
     default_models = (
-        "opus",
-        "sonnet",
-        "haiku",
+        *_ALIASES,
+        "claude-fable-5-2",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
-        "claude-fable-5-1",
-        "claude-haiku-4-5",
+        "claude-haiku-5-5",
     )
+
+    def local_models(self):
+        """Aliases, the user's configured model and picker extras, then every model Claude Code has cached."""
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        home = os.path.expanduser("~")
+        try:
+            state = json.loads(_read_text(os.path.join(config_dir or home, ".claude.json")) or "{}")
+            settings = json.loads(
+                _read_text(os.path.join(config_dir or os.path.join(home, ".claude"), "settings.json")) or "{}"
+            )
+        except ValueError:
+            return []
+        # shortcut: these two caches are undocumented Claude Code internals; if they move or
+        # empty out, this returns [] and the picker falls back to default_models.
+        known = [m for m in state.get("additionalModelCostsCache") or {} if str(m).startswith("claude-")]
+        if not known:
+            return []
+
+        def newest_first(model):
+            family = model.split("-")[1]
+            rank = self._ALIASES.index(family) if family in self._ALIASES else len(self._ALIASES)
+            version = [int(n) for n in re.findall(r"-(\d{1,2})(?=-|$)", model)]  # skips date suffixes
+            major, minor = (version + [0, 0])[:2]
+            return rank, -major, -minor, model
+
+        extras = [o.get("value") for o in state.get("additionalModelOptionsCache") or [] if isinstance(o, dict)]
+        models = list(self._ALIASES)
+        for model in (settings.get("model"), *extras, *sorted(known, key=newest_first)):
+            if isinstance(model, str) and model and model not in models:
+                models.append(model)
+        return models
 
     @staticmethod
     def _auth_detail(output: str, default: str) -> str:
@@ -676,7 +707,9 @@ class OpenCodeAdapter(CliAdapter):
         # `opencode auth list` prints one "<Provider>  <method>  stored" row per credential.
         providers = [ln.split("  ")[0] for ln in _clean_lines(output) if ln.lower().endswith("stored")]
         if not providers:
-            return "login_required", BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "No provider credentials — run `opencode auth login`"))
+            return "login_required", BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "No provider credentials — run `opencode auth login`")
+            )
         return ", ".join(providers)
 
     auth_detail_parser = _auth_detail
@@ -826,7 +859,9 @@ class CursorAdapter(CliAdapter):
         lines = _clean_lines(output)
         text = " ".join(lines).lower()
         if "not logged in" in text or "not authenticated" in text:
-            return "login_required", BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Not logged in — run `cursor-agent login`"))
+            return "login_required", BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "Not logged in — run `cursor-agent login`")
+            )
         line = next((ln for ln in lines if "logged in" in ln.lower()), default)
         return line.lstrip("✓ ").strip()
 
@@ -981,7 +1016,9 @@ class AntigravityAdapter(CliAdapter):
             if not line.lower().startswith("fetching") and not line.lower().startswith("error")
         ]
         if models:
-            return BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Logged in ({count} models available)"), count=len(models))
+            return BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "Logged in ({count} models available)"), count=len(models)
+            )
         if "error" in lower:
             return default or BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Login required"))
         return default or BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "Logged in"))
@@ -1168,10 +1205,18 @@ class KimiAdapter(CliAdapter):
     def _auth_detail(output, default):
         providers = [ln.split()[0] for ln in _clean_lines(output) if "type=" in ln]
         if not providers:
-            return "login_required", BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "No providers configured — run `kimi login`"))
+            return "login_required", BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "No providers configured — run `kimi login`")
+            )
         if len(providers) == 1:
-            return BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "1 provider: {providers}"), providers=providers[0])
-        return BackendFeedback(QT_TRANSLATE_NOOP("BackendFeedback", "{count} providers: {providers}"), count=len(providers), providers=", ".join(providers))
+            return BackendFeedback(
+                QT_TRANSLATE_NOOP("BackendFeedback", "1 provider: {providers}"), providers=providers[0]
+            )
+        return BackendFeedback(
+            QT_TRANSLATE_NOOP("BackendFeedback", "{count} providers: {providers}"),
+            count=len(providers),
+            providers=", ".join(providers),
+        )
 
     auth_detail_parser = _auth_detail
 
