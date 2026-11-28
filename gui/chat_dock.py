@@ -1990,6 +1990,8 @@ class ChatDock(QgsDockWidget):
         if not self._confirm_leave_running_task():  # before anything is created or evicted
             return
         warning = confirm_label = ""
+        # Save first: it bumps this session's updated_at, which changes which session gets evicted.
+        self._save_current_session(immediate=True)
         evict = getattr(self._session_store, "session_to_evict", lambda: None)()
         if evict is not None:
             # The store keeps a fixed number of sessions and would drop this one silently.
@@ -2001,7 +2003,6 @@ class ChatDock(QgsDockWidget):
             QCoreApplication.translate("ChatDock", "New session"), "", warning, confirm_label)
         if name is None:
             return
-        self._save_current_session(immediate=True)
         session = self._session_store.create_session(name)
         if self._toolkit is not None:
             self._toolkit.reset_agent_state()

@@ -982,13 +982,15 @@ class QgisToolkit:
                     timeout_s=ask_timeout,
                 )
                 with self._ask_user_lock:
-                    if self._ask_user_pending is not None:
+                    # An answer can land between wait() timing out and taking the lock; keep it.
+                    expired = self._ask_user_pending is not None and not wait_evt.is_set()
+                    if expired:
                         slot["choice"] = None
                         slot["free_text"] = None
                         slot["cancelled"] = True
                         wait_evt.set()
                 listener = self._ask_expired_listener
-                if listener is not None:
+                if expired and listener is not None:
                     try:
                         listener(wait_evt)
                     except Exception as exc:
@@ -1277,6 +1279,9 @@ class QgisToolkit:
         if reasons is None:
             return None
         reason, display_reason, details = reasons
+        # Model-supplied values must not add lines: the card reads line 1 as the question, the rest as targets.
+        display_reason = " ".join(str(display_reason).split())
+        details = [" ".join(str(d).split()) for d in details]
         if self.config and self.config.get("external_access_always_allowed", False):
             log_event("external_access.allowed", tool=tool_name, reason=reason, permanent=True)
             return None
